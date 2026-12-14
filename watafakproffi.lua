@@ -10,6 +10,12 @@ if _G.PrideGui then
     pcall(function() _G.PrideGui:Destroy() end)
     _G.PrideGui = nil
 end
+if _G.VoidYBAFarm then
+    pcall(function()
+        if _G.VoidYBAFarm.cleanup then _G.VoidYBAFarm.cleanup() end
+    end)
+    _G.VoidYBAFarm = nil
+end
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -18,6 +24,11 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TweenService = game:GetService("TweenService")
 local Workspace = game:GetService("Workspace")
 local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local TeleportService = game:GetService("TeleportService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local CoreGui = game:GetService("CoreGui")
 local Drawing = Drawing or {}
 
 local player = Players.LocalPlayer
@@ -35,6 +46,7 @@ end
 
 local config = {
     Key = "C",
+    AutoBlock_NPC = true,
     HideGuiKey = "K",
     FlyKey = "Z",
     Cooldown = 1.5,
@@ -68,6 +80,7 @@ local config = {
     AutoBarrage_AutoAim = true,
     FOV_Enabled = false,
     AutoBlock_Radius = 15,
+    AutoBlock_IgnoreFriends = false,
     FOV_Value = 70,
     AspectRatio_Enabled = false,
     AspectRatio_Value = 0.8,
@@ -83,10 +96,17 @@ local config = {
     SFE_Targets = {},
     InfJump_Enabled = false,
     BloodSeeker_Enabled = false,
-    LowHpSound_Enabled = false
+    LowHpSound_Enabled = false,
+    BoostFPS_Enabled = false,
+    Aim_Enabled = false,
+    Aim_Predict = false,
+    Aim_Bind = false,
+    Aim_Mode = "Default",
+    Aim_Key = "Q",
+    Aim_Part = "HumanoidRootPart"
 }
 
-local configPath = "PrideHub_V12_Config.json"
+local configPath = "PrideHub_V13_Config.json"
 
 local function saveConfig()
     if writefile then
@@ -118,6 +138,35 @@ local function loadConfig()
     end
 end
 loadConfig()
+
+local friendsList = {}
+local friendsLoaded = false
+local ignoreFriends = config.AutoBlock_IgnoreFriends or false
+
+local function loadFriendsList()
+    if friendsLoaded then return end
+    task.spawn(function()
+        pcall(function()
+            local success, pages = pcall(function()
+                return Players:GetFriendsAsync(player.UserId)
+            end)
+            if success and pages then
+                while true do
+                    for _, friend in ipairs(pages:GetCurrentPage()) do
+                        friendsList[friend.Id] = true
+                    end
+                    if pages.IsFinished then break end
+                    pages:AdvanceToNextPageAsync()
+                end
+            end
+            friendsLoaded = true
+        end)
+    end)
+end
+
+if ignoreFriends and not friendsLoaded then
+    loadFriendsList()
+end
 
 local OldSP_StandAnimId = "rbxassetid://6048287469"
 local OldSP_UserAnimId = "rbxassetid://6048287117"
@@ -151,9 +200,7 @@ local AutoBlockTimings = {
     ["6835249882"] = { delay = 205, hold = 500 },
     ["4608512208"] = { delay = 242, hold = 970 },
     ["4595562165"] = { delay = 205, hold = 500 },
-    ["11886825775"] = { delay = 121, hold = 500 },
-    ["12733014191"] = { delay = 394, hold = 500 },
-    ["10443021814"] = { delay = 242, hold = 500 },
+    ["11886825775"] = { delay = 159, hold = 400 },
 }
 
 local StunAnimIds = {
@@ -210,38 +257,9 @@ local trackers = {}
 local itemESPObjects = {}
 local sfeTargets = {}
 
-local friendsList = {}
-local friendsLoaded = false
-
-task.spawn(function()
-    pcall(function()
-        local success, pages = pcall(function()
-            return Players:GetFriendsAsync(player.UserId)
-        end)
-        if success and pages then
-            while true do
-                for _, friend in ipairs(pages:GetCurrentPage()) do
-                    friendsList[friend.Id] = true
-                end
-                if pages.IsFinished then break end
-                pages:AdvanceToNextPageAsync()
-            end
-        end
-        friendsLoaded = true
-    end)
-end)
-
-Players.PlayerAdded:Connect(function(newPlayer)
-    if not friendsLoaded then return end
-    pcall(function()
-        local success, isFriend = pcall(function()
-            return player:IsFriendsWith(newPlayer.UserId)
-        end)
-        if success and isFriend then
-            friendsList[newPlayer.UserId] = true
-        end
-    end)
-end)
+local aimActive = false
+local aimTarget = nil
+local originalAimCFrame = nil
 
 local OldNamecallTP
 OldNamecallTP = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
@@ -491,7 +509,6 @@ local function ToggleBloodSeeker(state)
     local function restoreStandColors()
         local living = Workspace:FindFirstChild("Living")
         if living and living:FindFirstChild(player.Name) and living[player.Name]:FindFirstChild("StandMorph") then
-            local standMorph = living[player.Name].StandMorph
             for part, color in pairs(originalStandColors) do
                 if part and part.Parent then
                     part.Color = color
@@ -527,19 +544,17 @@ local function ToggleBloodSeeker(state)
     end
 
     local function applyFog()
-        local lighting = game:GetService("Lighting")
-        lighting.FogColor = Color3.fromRGB(100, 0, 0)
-        lighting.FogEnd = 250
-        lighting.FogStart = 0
-        lighting.Brightness = 0.5
+        Lighting.FogColor = Color3.fromRGB(100, 0, 0)
+        Lighting.FogEnd = 250
+        Lighting.FogStart = 0
+        Lighting.Brightness = 0.5
     end
 
     if state then
-        local lighting = game:GetService("Lighting")
-        skyboxOriginalColor = lighting.FogColor
-        skyboxOriginalFogEnd = lighting.FogEnd
-        skyboxOriginalFogStart = lighting.FogStart
-        skyboxOriginalBrightness = lighting.Brightness
+        skyboxOriginalColor = Lighting.FogColor
+        skyboxOriginalFogEnd = Lighting.FogEnd
+        skyboxOriginalFogStart = Lighting.FogStart
+        skyboxOriginalBrightness = Lighting.Brightness
         applyFog()
 
         local map = Workspace:FindFirstChild("Map")
@@ -670,8 +685,7 @@ local function ToggleBloodSeeker(state)
             if not config.BloodSeeker_Enabled then return end
             PaintStand()
             renameGloves()
-            local lighting = game:GetService("Lighting")
-            if lighting.FogColor ~= Color3.fromRGB(100, 0, 0) then
+            if Lighting.FogColor ~= Color3.fromRGB(100, 0, 0) then
                 applyFog()
             end
         end)
@@ -719,11 +733,10 @@ local function ToggleBloodSeeker(state)
     else
         clearBloodConnections()
 
-        local lighting = game:GetService("Lighting")
-        lighting.FogColor = skyboxOriginalColor or Color3.fromRGB(255, 255, 255)
-        lighting.FogEnd = skyboxOriginalFogEnd or 100000
-        lighting.FogStart = skyboxOriginalFogStart or 0
-        lighting.Brightness = skyboxOriginalBrightness or 2
+        Lighting.FogColor = skyboxOriginalColor or Color3.fromRGB(255, 255, 255)
+        Lighting.FogEnd = skyboxOriginalFogEnd or 100000
+        Lighting.FogStart = skyboxOriginalFogStart or 0
+        Lighting.Brightness = skyboxOriginalBrightness or 2
 
         local map = Workspace:FindFirstChild("Map")
         if map and map:FindFirstChild("IMPORTANT") and map.IMPORTANT:FindFirstChild("Ocean") then
@@ -944,6 +957,8 @@ end
 local PlayerTab = Window:Tab({ Title = "Player 🏃", Icon = "user" })
 local ModifiersTab = Window:Tab({ Title = "Modifiers ✨", Icon = "sparkles" })
 local VisualsTab = Window:Tab({ Title = "Visuals 👁", Icon = "eye" })
+local AutofarmTab = Window:Tab({ Title = "Autofarm 🌾", Icon = "leaf" })
+local StandFarmTab = Window:Tab({ Title = "Stand Farm 🎯", Icon = "target" })
 local SettingsTab = Window:Tab({ Title = "Settings ⚙", Icon = "settings" })
 
 local PlayerSection1 = PlayerTab:Section({ Title = "Move Stacking Boxing Shuffle" })
@@ -1011,6 +1026,9 @@ PlayerSection4:Toggle({ Title = "Enable Invis", Value = config.Invis_Enabled, Ca
     saveConfig()
 end })
 
+local PlayerSectionNoclip = PlayerTab:Section({ Title = "Noclip" })
+PlayerSectionNoclip:Toggle({ Title = "Enable Noclip", Value = false, Callback = function(v) setNoclip(v) end })
+
 local PlayerSection5 = PlayerTab:Section({ Title = "Auto Barrage" })
 PlayerSection5:Toggle({ Title = "Enable Auto Barrage", Value = config.AutoBarrage_Enabled, Callback = function(v) config.AutoBarrage_Enabled = v saveConfig() end })
 PlayerSection5:Toggle({ Title = "Auto-Aim to Enemy", Value = config.AutoBarrage_AutoAim, Callback = function(v) config.AutoBarrage_AutoAim = v saveConfig() end })
@@ -1020,7 +1038,27 @@ PlayerSection5:Slider({ Title = "Barrage Time (s)", Min = 0, Max = 6, Step = 0.1
 
 local PlayerSection6 = PlayerTab:Section({ Title = "Auto Block (F)" })
 PlayerSection6:Toggle({ Title = "Enable Auto Block", Value = config.AutoBlock_Enabled, Callback = function(v) config.AutoBlock_Enabled = v saveConfig() end })
+PlayerSection6:Toggle({ Title = "Ignore Friends", Value = ignoreFriends, Callback = function(v)
+    ignoreFriends = v
+    config.AutoBlock_IgnoreFriends = v
+    if v and not friendsLoaded then
+        loadFriendsList()
+    end
+    saveConfig()
+end })
+PlayerSection6:Toggle({ Title = "Auto Block on NPC", Value = config.AutoBlock_NPC, Callback = function(v)
+    config.AutoBlock_NPC = v
+    saveConfig()
+end })
 PlayerSection6:Slider({ Title = "Scan Radius (Studs)", Min = 5, Max = 50, Step = 1, Default = config.AutoBlock_Radius, Callback = function(v) config.AutoBlock_Radius = v saveConfig() end })
+
+local PlayerSection8 = PlayerTab:Section({ Title = "Aim" })
+PlayerSection8:Toggle({ Title = "Enable Aim", Value = config.Aim_Enabled, Callback = function(v) config.Aim_Enabled = v saveConfig() end })
+PlayerSection8:Toggle({ Title = "Aim Bind", Value = config.Aim_Bind, Callback = function(v) config.Aim_Bind = v saveConfig() end })
+PlayerSection8:Input({ Title = "Aim Keybind", Value = config.Aim_Key, Placeholder = "Key", Callback = function(v) config.Aim_Key = v saveConfig() end })
+PlayerSection8:Toggle({ Title = "Predict", Value = config.Aim_Predict, Callback = function(v) config.Aim_Predict = v saveConfig() end })
+PlayerSection8:Dropdown({ Title = "Aim Mode", Values = {"Default", "Silent"}, Default = config.Aim_Mode, Callback = function(v) config.Aim_Mode = v saveConfig() end })
+PlayerSection8:Dropdown({ Title = "Aim Part", Values = {"HumanoidRootPart", "Head"}, Default = config.Aim_Part, Callback = function(v) config.Aim_Part = v saveConfig() end })
 
 local ModSection1 = ModifiersTab:Section({ Title = "Star Finger 360" })
 ModSection1:Toggle({ Title = "Enable Star Finger 360", Value = config.SP_T_Enabled, Callback = function(v) config.SP_T_Enabled = v saveConfig() end })
@@ -1207,9 +1245,9 @@ VisSection9:Input({ Title = "Skybox Color", Value = config.SkyboxColor, Callback
     config.SkyboxColor = text
     local r, g, b = text:match("(%d+),%s*(%d+),%s*(%d+)")
     if r and g and b then
-        local lighting = game:GetService("Lighting")
-        if not skyboxOriginalColor then skyboxOriginalColor = lighting.FogColor end
-        lighting.FogColor = Color3.fromRGB(tonumber(r), tonumber(g), tonumber(b))
+        if not skyboxOriginalColor then skyboxOriginalColor = Lighting.FogColor end
+        Lighting.Ambient = Color3.fromRGB(tonumber(r), tonumber(g), tonumber(b))
+        Lighting.OutdoorAmbient = Color3.fromRGB(tonumber(r), tonumber(g), tonumber(b))
     end
     saveConfig()
 end })
@@ -1243,26 +1281,1990 @@ VisSection10:Toggle({ Title = "Enable Blood Seeker", Value = config.BloodSeeker_
     saveConfig()
 end })
 
+local VisSection11 = VisualsTab:Section({ Title = "Boost FPS" })
+VisSection11:Toggle({ Title = "Enable Boost FPS", Value = config.BoostFPS_Enabled, Callback = function(v)
+    config.BoostFPS_Enabled = v
+    if v then
+        for _, obj in ipairs(Workspace:GetDescendants()) do
+            if obj:IsA("BasePart") then
+                obj.CastShadow = false
+                if obj:IsA("MeshPart") then obj.TextureID = "" end
+            end
+            if obj:IsA("Decal") or obj:IsA("Texture") then obj.Texture = "" end
+            if obj:IsA("ParticleEmitter") or obj:IsA("Smoke") or obj:IsA("Fire") or obj:IsA("Sparkles") then obj:Destroy() end
+        end
+    end
+    saveConfig()
+end })
+
+local SkinChangerTab = Window:Tab({ Title = "Skin Changer 🎨", Icon = "palette" })
+
+local SKINS_CONFIG = {
+    { Name = "OVA Platinum", Id = "79661680582199" },
+    { Name = "Jack-O-Platinum", Id = "72238327850407" },
+    { Name = "Pilgrim Platinum", Id = "106016234950341" },
+    { Name = "Festive Platinum", Id = "110653418780641" },
+    { Name = "Pine Experience", Id = "84624885499424" },
+}
+
+local SKIN_STAND_LIST = {
+    "Shadow The World","Scary Monsters","The World Over Heaven","Gold Experience Requiem",
+    "Gold Experience","Crazy Diamond Requiem","Tusk Act 4","The World","Silver Chariot Requiem",
+    "Star Platinum: The World","Diver Down","Crazy Diamond","The World Alternate Universe",
+    "Weather Report","Killer Queen","Made In Heaven","King Crimson Requiem","Anubis",
+    "Magician's Red","Chili Pepper Alternate Universe","Star Platinum","Mr. President",
+    "Silver Chariot","Soft & Wet: Go Beyond","Dirty Deeds Done Dirt Cheap: Love Train",
+    "Red Hot Chili Pepper","C-Moon","Killer Queen: Bites The Dust","Soft & Wet",
+    "Whitesnake","Hierophant Green","Stone Free","Cream","The Hand","Sticky Fingers",
+    "Beach Boy","White Album","Aerosmith","Hermit Purple","Purple Haze","Dirty Deeds Done Dirt Cheap",
+}
+
+local skinEnv = {
+    Active = true,
+    Connections = {},
+    CurrentVisual = nil,
+    SelectedSkin = nil,
+    ModelCache = {},
+}
+
+local skinPlayers = game:GetService("Players")
+local skinRunService = game:GetService("RunService")
+local skinLocalPlayer = skinPlayers.LocalPlayer
+
+local function skinGetModelTemplate(rawId)
+    local cleanId = tostring(rawId):gsub("rbxassetid://", "")
+    if skinEnv.ModelCache[cleanId] then return skinEnv.ModelCache[cleanId] end
+    local ok, objects = pcall(function() return game:GetObjects("rbxassetid://" .. cleanId) end)
+    if ok and objects and #objects > 0 then
+        skinEnv.ModelCache[cleanId] = objects[1]
+        return objects[1]
+    end
+    return nil
+end
+
+local function skinClearVisual()
+    if skinEnv.CurrentVisual then
+        skinEnv.CurrentVisual:Destroy()
+        skinEnv.CurrentVisual = nil
+    end
+    local living = workspace:FindFirstChild("Living")
+    local char = (living and living:FindFirstChild(skinLocalPlayer.Name)) or skinLocalPlayer.Character
+    local oldMorph = char and char:FindFirstChild("StandMorph")
+    if oldMorph then
+        for _, obj in ipairs(oldMorph:GetDescendants()) do
+            if obj:IsA("BasePart") and obj.Name ~= "HumanoidRootPart" then
+                if not skinEnv.SelectedSkin then obj.Transparency = 0 end
+            elseif obj:IsA("Decal") or obj:IsA("Texture") then
+                if not skinEnv.SelectedSkin then obj.Transparency = 0 end
+            elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") then
+                if not skinEnv.SelectedSkin then obj.Enabled = true end
+            end
+        end
+    end
+end
+
+local skinActiveRenderConn = nil
+
+local function skinBindVisualStand(oldMorph)
+    if skinActiveRenderConn and skinActiveRenderConn.Connected then
+        skinActiveRenderConn:Disconnect()
+        skinActiveRenderConn = nil
+    end
+    if skinEnv.CurrentVisual then
+        skinEnv.CurrentVisual:Destroy()
+        skinEnv.CurrentVisual = nil
+    end
+    if not skinEnv.Active or not oldMorph or not oldMorph.Parent then return end
+    if not skinEnv.SelectedSkin or not skinEnv.SelectedSkin.Id or skinEnv.SelectedSkin.Id == "" then
+        skinClearVisual()
+        return
+    end
+    local templateModel = skinGetModelTemplate(skinEnv.SelectedSkin.Id)
+    if not templateModel then
+        if Window and Window.Notify then
+            Window:Notify({ Title = "Skin Changer", Content = "No skin yet — add ID for: " .. tostring(skinEnv.SelectedSkin.Name), Duration = 4 })
+        end
+        skinClearVisual()
+        return
+    end
+    local newMorph = templateModel:Clone()
+    newMorph.Name = "VisualStandShell"
+    for _, desc in ipairs(newMorph:GetDescendants()) do
+        if desc:IsA("Humanoid") or desc:IsA("Script") or desc:IsA("LocalScript") then
+            desc:Destroy()
+        elseif desc:IsA("BasePart") then
+            desc.Anchored = false
+            desc.CanCollide = false
+            desc.CanTouch = false
+            desc.CanQuery = false
+            desc.Massless = true
+        end
+    end
+    local animCtrl = newMorph:FindFirstChildWhichIsA("AnimationController") or Instance.new("AnimationController", newMorph)
+    if not animCtrl:FindFirstChildWhichIsA("Animator") then Instance.new("Animator", animCtrl) end
+    newMorph.Parent = workspace.CurrentCamera
+    skinEnv.CurrentVisual = newMorph
+    local oldRoot = oldMorph:FindFirstChild("HumanoidRootPart") or oldMorph:FindFirstChild("UpperTorso") or oldMorph:FindFirstChild("Torso") or oldMorph.PrimaryPart
+    local newRoot = newMorph:FindFirstChild("HumanoidRootPart") or newMorph:FindFirstChild("UpperTorso") or newMorph:FindFirstChild("Torso") or newMorph.PrimaryPart
+    if not (oldRoot and newRoot) then skinClearVisual() return end
+    newRoot.Anchored = true
+    newRoot.Transparency = 1
+    local oldMotors = {}
+    for _, m in ipairs(oldMorph:GetDescendants()) do
+        if m:IsA("Motor6D") then oldMotors[m.Name] = m end
+    end
+    local motorPairs = {}
+    for _, m in ipairs(newMorph:GetDescendants()) do
+        if m:IsA("Motor6D") and oldMotors[m.Name] then
+            table.insert(motorPairs, { old = oldMotors[m.Name], new = m })
+        end
+    end
+    skinActiveRenderConn = skinRunService.RenderStepped:Connect(function()
+        if not skinEnv.Active or not oldMorph.Parent or not newMorph.Parent or not skinEnv.SelectedSkin then
+            if skinActiveRenderConn and skinActiveRenderConn.Connected then skinActiveRenderConn:Disconnect() end
+            if skinEnv.CurrentVisual == newMorph then
+                newMorph:Destroy()
+                skinEnv.CurrentVisual = nil
+            end
+            return
+        end
+        for _, obj in ipairs(oldMorph:GetDescendants()) do
+            if obj:IsA("BasePart") or obj:IsA("Decal") or obj:IsA("Texture") then
+                if obj.Transparency ~= 1 then obj.Transparency = 1 end
+            elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") then
+                if obj.Enabled then obj.Enabled = false end
+            end
+        end
+        newRoot.CFrame = oldRoot.CFrame
+        for _, pair in ipairs(motorPairs) do pair.new.Transform = pair.old.Transform end
+    end)
+    table.insert(skinEnv.Connections, skinActiveRenderConn)
+end
+
+local function skinRefreshCurrentStand()
+    local living = workspace:FindFirstChild("Living")
+    local char = (living and living:FindFirstChild(skinLocalPlayer.Name)) or skinLocalPlayer.Character
+    local oldMorph = char and char:FindFirstChild("StandMorph")
+    if oldMorph then task.spawn(skinBindVisualStand, oldMorph) else skinClearVisual() end
+end
+
+local function skinParseStandName(skinName)
+    local stand = skinName:match("%((.-)%)")
+    if not stand then return nil end
+    for _, s in ipairs(SKIN_STAND_LIST) do
+        if s:lower() == stand:lower() then return s end
+    end
+    return nil
+end
+
+local skinsByStand = {}
+for _, skin in ipairs(SKINS_CONFIG) do
+    local stand = skinParseStandName(skin.Name)
+    if stand then
+        skinsByStand[stand] = skinsByStand[stand] or {}
+        table.insert(skinsByStand[stand], skin)
+    end
+end
+
+local standNames = {}
+for stand, _ in pairs(skinsByStand) do table.insert(standNames, stand) end
+table.sort(standNames)
+
+local skinTabSection = SkinChangerTab:Section({ Title = "Select Stand" })
+skinTabSection:Dropdown({
+    Title = "Stand",
+    Values = standNames,
+    Default = standNames[1],
+    Callback = function(selected)
+        local skins = skinsByStand[selected] or {}
+        if #skins == 0 then
+            Window:Notify({ Title = "Skin Changer", Content = "No skin yet for: " .. tostring(selected), Duration = 4 })
+            return
+        end
+        for _, skin in ipairs(skins) do
+            if not skin.Id or skin.Id == "" then
+                Window:Notify({ Title = "Skin Changer", Content = "No skin yet — add ID for: " .. tostring(skin.Name), Duration = 4 })
+            else
+                skinEnv.SelectedSkin = skin
+                skinRefreshCurrentStand()
+                Window:Notify({ Title = "Skin Changer", Content = "Applied: " .. tostring(skin.Name), Duration = 3 })
+            end
+        end
+    end,
+})
+
+local skinButtonsSection = SkinChangerTab:Section({ Title = "Skins" })
+for _, skin in ipairs(SKINS_CONFIG) do
+    local hasId = skin.Id and skin.Id ~= ""
+    skinButtonsSection:Button({
+        Title = hasId and skin.Name or (skin.Name .. " — No skin yet"),
+        Callback = function()
+            if not hasId then
+                Window:Notify({ Title = "Skin Changer", Content = "No skin yet — add ID for: " .. tostring(skin.Name), Duration = 4 })
+                return
+            end
+            skinEnv.SelectedSkin = skin
+            skinRefreshCurrentStand()
+            Window:Notify({ Title = "Skin Changer", Content = "Applied: " .. tostring(skin.Name), Duration = 3 })
+        end,
+    })
+end
+
+local skinOrigBtn = SkinChangerTab:Section({ Title = "Reset" })
+skinOrigBtn:Button({
+    Title = "Original Stand (Off)",
+    Callback = function()
+        skinEnv.SelectedSkin = nil
+        skinRefreshCurrentStand()
+        Window:Notify({ Title = "Skin Changer", Content = "Original stand restored", Duration = 3 })
+    end,
+})
+
+local function skinHookCharacter(char)
+    if not char or not skinEnv.Active then return end
+    local existing = char:FindFirstChild("StandMorph")
+    if existing then
+        task.spawn(function() task.wait(0.35) skinBindVisualStand(existing) end)
+    end
+    table.insert(skinEnv.Connections, char.ChildAdded:Connect(function(child)
+        if not skinEnv.Active then return end
+        if child.Name == "StandMorph" then
+            task.wait(0.35)
+            skinBindVisualStand(child)
+        end
+    end))
+    table.insert(skinEnv.Connections, char.ChildRemoved:Connect(function(child)
+        if not skinEnv.Active then return end
+        if child.Name == "StandMorph" and skinEnv.CurrentVisual then
+            skinEnv.CurrentVisual:Destroy()
+            skinEnv.CurrentVisual = nil
+        end
+    end))
+end
+
+local skinLiving = workspace:FindFirstChild("Living")
+local skinCurrentChar = (skinLiving and skinLiving:FindFirstChild(skinLocalPlayer.Name)) or skinLocalPlayer.Character
+skinHookCharacter(skinCurrentChar)
+table.insert(skinEnv.Connections, skinLocalPlayer.CharacterAdded:Connect(function(newChar)
+    if not skinEnv.Active then return end
+    task.wait(0.2)
+    local targetChar = (skinLiving and skinLiving:FindFirstChild(skinLocalPlayer.Name)) or newChar
+    skinHookCharacter(targetChar)
+end))
+
+table.insert(connections, skinLocalPlayer.CharacterAdded:Connect(function()
+    if skinEnv.SelectedSkin then task.wait(0.5) skinRefreshCurrentStand() end
+end))
+
 local SettingsSection = SettingsTab:Section({ Title = "GUI Settings" })
 SettingsSection:Input({ Title = "Hide GUI Keybind", Value = config.HideGuiKey, Callback = function(k) config.HideGuiKey = k saveConfig() end })
+
+local AutofarmConfig = {
+    FPSCap = 60,
+    RenderDistance = 5,
+    RemoveTrees = false,
+    ServerHop = false,
+    TPOffset = 10,
+    TPSpeed = 1.0,
+    TPCooldown = 0.15,
+    AutoSell = false,
+    WebhookURL = "",
+    CameraInItem = false,
+    ShowClock = true,
+    OptLowGraphics = false,
+    OptDisableShadows = false,
+    OptRemoveParticles = false,
+    OptRemoveWeather = false,
+    AutoReconnect = false,
+}
+
+local SELL_ITEMS_DEFAULT = {
+    "Gold Coin", "Rokakaka", "Pure Rokakaka", "Mysterious Arrow",
+    "Diamond", "Ancient Scroll", "Caesar's Headband", "Stone Mask",
+    "Rib Cage of The Saint's Corpse", "Quinton's Glove",
+    "Zeppeli's Hat", "Lucky Arrow", "Lucky Stone Mask", "Clackers",
+    "Steel Ball", "Dio's Diary"
+}
+
+local BaseMaxAmounts = {
+    ["Gold Coin"] = 45, ["Rokakaka"] = 25, ["Pure Rokakaka"] = 10,
+    ["Mysterious Arrow"] = 25, ["Diamond"] = 30, ["Ancient Scroll"] = 10,
+    ["Caesar's Headband"] = 10, ["Stone Mask"] = 10,
+    ["Rib Cage of The Saint's Corpse"] = 20, ["Quinton's Glove"] = 10,
+    ["Zeppeli's Hat"] = 10, ["Lucky Arrow"] = 10, ["Lucky Stone Mask"] = 10,
+    ["Clackers"] = 10, ["Steel Ball"] = 10, ["Dio's Diary"] = 10,
+}
+
+local MaxItemAmounts = {}
+for k, v in pairs(BaseMaxAmounts) do MaxItemAmounts[k] = v end
+
+local has2xInventory = false
+local GAMEPASS_2X_INVENTORY = 14597778
+
+local AutoSellItems = {}
+for _, name in ipairs(SELL_ITEMS_DEFAULT) do AutoSellItems[name] = true end
+
+local AutoCollectItems = {}
+for _, name in ipairs(SELL_ITEMS_DEFAULT) do AutoCollectItems[name] = true end
+
+local AUTOFARM_CONFIG_FILE = "pride_autofarm_config.json"
+
+local function loadAutofarmConfig()
+    if isfile and isfile(AUTOFARM_CONFIG_FILE) then
+        local ok, data = pcall(function()
+            return HttpService:JSONDecode(readfile(AUTOFARM_CONFIG_FILE))
+        end)
+        if ok and type(data) == "table" then
+            for k, v in pairs(data) do
+                if k ~= "AutoSellItems" and k ~= "AutoCollectItems" then
+                    AutofarmConfig[k] = v
+                end
+            end
+            if type(data.AutoSellItems) == "table" then AutoSellItems = data.AutoSellItems end
+            if type(data.AutoCollectItems) == "table" then AutoCollectItems = data.AutoCollectItems end
+        end
+    end
+end
+
+local function saveAutofarmConfig()
+    if writefile then
+        local out = {}
+        for k, v in pairs(AutofarmConfig) do out[k] = v end
+        out.AutoSellItems = AutoSellItems
+        out.AutoCollectItems = AutoCollectItems
+        pcall(function()
+            writefile(AUTOFARM_CONFIG_FILE, HttpService:JSONEncode(out))
+        end)
+    end
+end
+
+loadAutofarmConfig()
+
+task.spawn(function()
+    pcall(function()
+        has2xInventory = MarketplaceService:UserOwnsGamePassAsync(player.UserId, GAMEPASS_2X_INVENTORY)
+    end)
+    if has2xInventory then
+        for k, v in pairs(BaseMaxAmounts) do MaxItemAmounts[k] = v * 2 end
+    end
+end)
+
+local function sendAutofarmWebhook(content)
+    if not AutofarmConfig.WebhookURL or AutofarmConfig.WebhookURL == "" then return end
+    local body = HttpService:JSONEncode({
+        content = content,
+        username = "Pride | YBA Farm",
+    })
+    task.spawn(function()
+        local reqFunc = nil
+        if syn and syn.request then reqFunc = syn.request
+        elseif http_request then reqFunc = http_request
+        elseif request then reqFunc = request
+        elseif http and http.request then reqFunc = http.request end
+        if reqFunc then
+            pcall(function()
+                reqFunc({
+                    Url = AutofarmConfig.WebhookURL,
+                    Method = "POST",
+                    Headers = { ["Content-Type"] = "application/json" },
+                    Body = body
+                })
+            end)
+        else
+            pcall(function()
+                HttpService:PostAsync(AutofarmConfig.WebhookURL, body, Enum.HttpContentType.ApplicationJson)
+            end)
+        end
+    end)
+end
+
+local function countItem(name)
+    local count = 0
+    if player.Backpack then
+        for _, tool in ipairs(player.Backpack:GetChildren()) do
+            if tool.Name == name then count = count + 1 end
+        end
+    end
+    if player.Character then
+        for _, obj in ipairs(player.Character:GetChildren()) do
+            if obj:IsA("Tool") and obj.Name == name then count = count + 1 end
+        end
+    end
+    return count
+end
+
+local function isItemFull(name)
+    local cap = MaxItemAmounts[name]
+    if not cap then return false end
+    return countItem(name) >= cap
+end
+
+local function getMaxAmount(name)
+    return MaxItemAmounts[name] or 0
+end
+
+local function getItemPosition(item)
+    if item:IsA("Model") then
+        local mesh = item:FindFirstChildWhichIsA("MeshPart", true)
+        if mesh then return mesh.Position end
+        local primary = item.PrimaryPart
+        if primary then return primary.Position end
+        for _, d in ipairs(item:GetChildren()) do
+            if d:IsA("BasePart") then return d.Position end
+        end
+    elseif item:IsA("BasePart") then
+        return item.Position
+    end
+    return nil
+end
+
+local function getItemProximityPrompt(item)
+    if not item then return nil end
+    if item:IsA("Model") then
+        local mesh = item:FindFirstChildWhichIsA("MeshPart", true)
+        if mesh then
+            local prox = mesh:FindFirstChildWhichIsA("ProximityPrompt")
+            if prox then return prox end
+        end
+        return item:FindFirstChildWhichIsA("ProximityPrompt", true)
+    elseif item:IsA("BasePart") then
+        return item:FindFirstChildWhichIsA("ProximityPrompt")
+    end
+    return nil
+end
+
+local function getItemName(item)
+    if not item then return "" end
+    local prox = getItemProximityPrompt(item)
+    if prox and prox.ObjectText and prox.ObjectText ~= "" then
+        return prox.ObjectText
+    end
+    return item.Name
+end
+
+local function isItemAvailable(item)
+    if not item or not item.Parent then return false end
+    if item:IsA("Model") then
+        for _, d in ipairs(item:GetChildren()) do
+            if d:IsA("BasePart") and d.Transparency < 0.95 then return true end
+        end
+        return false
+    elseif item:IsA("BasePart") then
+        return item.Transparency < 0.95
+    end
+    return false
+end
+
+local function getItemFolder()
+    local spawns = workspace:FindFirstChild("Item_Spawns")
+    if not spawns then return nil end
+    return spawns:FindFirstChild("Items")
+end
+
+local function getAllItems()
+    local folder = getItemFolder()
+    if not folder then return {} end
+    local items = {}
+    for _, item in ipairs(folder:GetChildren()) do
+        if isItemAvailable(item) then
+            local name = getItemName(item)
+            if AutoCollectItems[name] ~= false and not isItemFull(name) then
+                local pos = getItemPosition(item)
+                if pos then table.insert(items, {item = item, pos = pos, name = name}) end
+            end
+        end
+    end
+    return items
+end
+
+local autofarmEnabled = false
+local noclipEnabled = false
+local cameraNoclipEnabled = false
+local randomTPEnabled = true
+local autoStealEnabled = true
+local lockConnection = nil
+local lockedPosition = nil
+local farmCoroutine = nil
+local noclipConnection = nil
+local hopConnection = nil
+local currentTarget = nil
+local animTrack = nil
+local animConnection = nil
+local ANIM_ID = "rbxassetid://72675993856360"
+local ANIM_START_TIME = 0.5
+
+local cameraInItemEnabled = false
+local cameraTargetItem = nil
+local cameraLockConnection = nil
+local lastMouseYaw = 0
+local lastMousePitch = 0
+local mouseInputConn = nil
+local savedCameraType = nil
+
+local CUSTOM_TP_POINTS = {
+    Vector3.new(95, 62, 72), Vector3.new(-216, 10, -66),
+    Vector3.new(-36, -42, 523), Vector3.new(39, -33, 23),
+    Vector3.new(-200, -33, -269), Vector3.new(-65, -33, -606),
+    Vector3.new(73, 24, -932), Vector3.new(97, 14, -531),
+    Vector3.new(253, 57, -210), Vector3.new(509, 14, 106),
+    Vector3.new(976, -43, -111), Vector3.new(-655, -21, -750),
+    Vector3.new(-190, 15, -585), Vector3.new(-182, 0, -231)
+}
+local WEATHER_VALUE = "Sunny"
+
+local threeDDisabled = false
+local totalTPs = 0
+local totalPicked = 0
+local pickedItems = {}
+local lastPickedItem = "—"
+local threeDOverlay = nil
+local overlayLabels = nil
+
+local autoSellLoopThread = nil
+local currentClickCount = 0
+
+local autoStealThread = nil
+local autoBuyEnabled = false
+local autoBuyThread = nil
+local autoReconnectEnabled = false
+local autoReconnectThread = nil
+
+local lastTPTime = 0
+local TPCooldownValue = AutofarmConfig.TPCooldown or 0.15
+
+local function lockToPosition(position)
+    local now = tick()
+    local elapsed = now - lastTPTime
+    if elapsed < TPCooldownValue then
+        task.wait(TPCooldownValue - elapsed)
+    end
+    lastTPTime = tick()
+    totalTPs = totalTPs + 1
+    lockedPosition = Vector3.new(position.X, position.Y - AutofarmConfig.TPOffset, position.Z)
+    if lockConnection then lockConnection:Disconnect() end
+    lockConnection = RunService.Heartbeat:Connect(function()
+        if not autofarmEnabled or not lockedPosition then return end
+        local char = player.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+        local cam = workspace.CurrentCamera
+        local flatDir = Vector3.new(0, 0, -1)
+        if cam then
+            local look = cam.CFrame.LookVector
+            local flat = Vector3.new(look.X, 0, look.Z)
+            if flat.Magnitude > 0.01 then flatDir = flat.Unit end
+        end
+        hrp.CFrame = CFrame.new(lockedPosition, lockedPosition + flatDir)
+        hrp.Velocity = Vector3.zero
+    end)
+end
+
+local function unlockPosition()
+    lockedPosition = nil
+    if lockConnection then
+        lockConnection:Disconnect()
+        lockConnection = nil
+    end
+end
+
+local function randomTeleport()
+    if #CUSTOM_TP_POINTS > 0 then
+        local chosen = CUSTOM_TP_POINTS[math.random(1, #CUSTOM_TP_POINTS)]
+        lockToPosition(chosen)
+    end
+end
+
+local function enableNoclip()
+    if noclipConnection then noclipConnection:Disconnect() end
+    noclipConnection = RunService.Stepped:Connect(function()
+        if noclipEnabled and player.Character then
+            for _, part in pairs(player.Character:GetDescendants()) do
+                if part:IsA("BasePart") then part.CanCollide = false end
+            end
+        end
+    end)
+end
+
+local function disableNoclip()
+    if noclipConnection then
+        noclipConnection:Disconnect()
+        noclipConnection = nil
+    end
+    if player.Character then
+        for _, part in pairs(player.Character:GetDescendants()) do
+            if part:IsA("BasePart") then part.CanCollide = true end
+        end
+    end
+end
+
+local cameraNoclipActive = false
+local cameraNoclipBackup = nil
+local cameraNoclipConn = nil
+
+local function enableCameraNoclip()
+    if cameraNoclipActive then return end
+    cameraNoclipActive = true
+    cameraNoclipBackup = {}
+    local function apply()
+        pcall(function()
+            for _, obj in ipairs(workspace:GetDescendants()) do
+                if obj:IsA("BasePart") then
+                    if cameraNoclipBackup[obj] == nil then
+                        cameraNoclipBackup[obj] = obj.LocalTransparencyModifier
+                    end
+                    obj.LocalTransparencyModifier = 1
+                end
+            end
+        end)
+    end
+    apply()
+    if cameraNoclipConn then cameraNoclipConn:Disconnect() end
+    cameraNoclipConn = workspace.DescendantAdded:Connect(function(obj)
+        if cameraNoclipActive and obj:IsA("BasePart") then
+            task.wait()
+            if cameraNoclipActive and obj.Parent then
+                if cameraNoclipBackup[obj] == nil then
+                    cameraNoclipBackup[obj] = obj.LocalTransparencyModifier
+                end
+                obj.LocalTransparencyModifier = 1
+            end
+        end
+    end)
+    pcall(function()
+        local cam = workspace.CurrentCamera
+        if cam then cam.CanCollide = false end
+    end)
+end
+
+local function disableCameraNoclip()
+    if not cameraNoclipActive then return end
+    cameraNoclipActive = false
+    if cameraNoclipConn then
+        cameraNoclipConn:Disconnect()
+        cameraNoclipConn = nil
+    end
+    pcall(function()
+        for obj, orig in pairs(cameraNoclipBackup or {}) do
+            if obj and obj.Parent then
+                pcall(function() obj.LocalTransparencyModifier = orig or 0 end)
+            end
+        end
+    end)
+    cameraNoclipBackup = nil
+    pcall(function()
+        local cam = workspace.CurrentCamera
+        if cam then cam.CanCollide = true end
+    end)
+end
+
+local function setCameraNoclip(state)
+    cameraNoclipEnabled = state
+    if state then enableCameraNoclip() else disableCameraNoclip() end
+end
+
+local function lockCameraToItem(item)
+    if not cameraInItemEnabled then return end
+    cameraTargetItem = item
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    savedCameraType = cam.CameraType
+    cam.CameraType = Enum.CameraType.Scriptable
+    lastMouseYaw = 0
+    lastMousePitch = 0
+    if mouseInputConn then mouseInputConn:Disconnect() end
+    mouseInputConn = UserInputService.InputChanged:Connect(function(input)
+        if not cameraTargetItem then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement then
+            lastMouseYaw = lastMouseYaw - input.Delta.X * 0.005
+            lastMousePitch = math.clamp(lastMousePitch - input.Delta.Y * 0.005, -math.rad(80), math.rad(80))
+        end
+    end)
+    if cameraLockConnection then cameraLockConnection:Disconnect() end
+    cameraLockConnection = RunService.RenderStepped:Connect(function()
+        if not cameraTargetItem or not autofarmEnabled then return end
+        local cam2 = workspace.CurrentCamera
+        if not cam2 then return end
+        local targetPos = nil
+        if cameraTargetItem and cameraTargetItem.Parent then
+            targetPos = getItemPosition(cameraTargetItem)
+        end
+        if not targetPos then return end
+        local c = math.cos(lastMousePitch)
+        local s = math.sin(lastMousePitch)
+        local lookDir = Vector3.new(
+            math.sin(lastMouseYaw) * c,
+            s,
+            math.cos(lastMouseYaw) * c
+        )
+        cam2.CFrame = CFrame.new(targetPos, targetPos + lookDir)
+    end)
+end
+
+local function unlockCamera()
+    cameraTargetItem = nil
+    if cameraLockConnection then
+        cameraLockConnection:Disconnect()
+        cameraLockConnection = nil
+    end
+    if mouseInputConn then
+        mouseInputConn:Disconnect()
+        mouseInputConn = nil
+    end
+    pcall(function()
+        local cam = workspace.CurrentCamera
+        if cam then cam.CameraType = savedCameraType or Enum.CameraType.Custom end
+    end)
+end
+
+local function setCameraInItem(state)
+    cameraInItemEnabled = state
+    if not state then unlockCamera() end
+end
+
+local startFarmTime = 0
+local totalSoldCount = 0
+local hopCount = 0
+local lastJobId = game.JobId
+local transparencyBackup = {}
+local overlayConn = nil
+
+local function formatNumber(n)
+    local formatted = tostring(math.floor(n))
+    while true do
+        formatted, k = formatted:gsub("^(-?%d+)(%d%d%d)", '%1,%2')
+        if k == 0 then break end
+    end
+    return formatted
+end
+
+local function formatTime(seconds)
+    local h = math.floor(seconds / 3600)
+    local m = math.floor((seconds % 3600) / 60)
+    local s = math.floor(seconds % 60)
+    return string.format("%02d:%02d:%02d", h, m, s)
+end
+
+local function enable3DOff()
+    threeDDisabled = true
+    startFarmTime = tick()
+    transparencyBackup = {}
+    local function applyTransparency()
+        pcall(function()
+            for _, obj in ipairs(workspace:GetDescendants()) do
+                if obj:IsA("BasePart") then
+                    if transparencyBackup[obj] == nil then
+                        transparencyBackup[obj] = obj.LocalTransparencyModifier
+                    end
+                    obj.LocalTransparencyModifier = 1
+                end
+            end
+        end)
+    end
+    applyTransparency()
+    if overlayConn then overlayConn:Disconnect() end
+    overlayConn = workspace.DescendantAdded:Connect(function(obj)
+        if threeDDisabled and obj:IsA("BasePart") then
+            task.wait()
+            if threeDDisabled and obj.Parent then
+                if transparencyBackup[obj] == nil then
+                    transparencyBackup[obj] = obj.LocalTransparencyModifier
+                end
+                obj.LocalTransparencyModifier = 1
+            end
+        end
+    end)
+    if threeDOverlay then threeDOverlay:Destroy() end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "Void3DOffOverlay"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 999
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+    pcall(function() gui.Parent = CoreGui end)
+    if not gui.Parent then gui.Parent = player:WaitForChild("PlayerGui") end
+    local bg = Instance.new("Frame")
+    bg.Name = "BG"
+    bg.Size = UDim2.new(1, 0, 1, 0)
+    bg.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    bg.BorderSizePixel = 0
+    bg.ZIndex = 1
+    bg.Active = true
+    bg.Parent = gui
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Size = UDim2.new(0, 600, 0, 400)
+    mainFrame.Position = UDim2.new(0.5, -300, 0.5, -200)
+    mainFrame.BackgroundTransparency = 1
+    mainFrame.Parent = bg
+    local earned = Instance.new("TextLabel")
+    earned.Size = UDim2.new(1, 0, 0, 50)
+    earned.BackgroundTransparency = 1
+    earned.Text = "+$0"
+    earned.TextColor3 = Color3.fromRGB(255, 255, 255)
+    earned.Font = Enum.Font.Code
+    earned.TextSize = 36
+    earned.ZIndex = 2
+    earned.Parent = mainFrame
+    local earnedLbl = Instance.new("TextLabel")
+    earnedLbl.Size = UDim2.new(1, 0, 0, 20)
+    earnedLbl.Position = UDim2.new(0, 0, 0, 50)
+    earnedLbl.BackgroundTransparency = 1
+    earnedLbl.Text = "Earned"
+    earnedLbl.TextColor3 = Color3.fromRGB(100, 100, 100)
+    earnedLbl.Font = Enum.Font.Code
+    earnedLbl.TextSize = 14
+    earnedLbl.ZIndex = 2
+    earnedLbl.Parent = mainFrame
+    local loadingLbl = Instance.new("TextLabel")
+    loadingLbl.Size = UDim2.new(1, 0, 0, 20)
+    loadingLbl.Position = UDim2.new(0, 0, 0, 80)
+    loadingLbl.BackgroundTransparency = 1
+    loadingLbl.Text = "Loading"
+    loadingLbl.TextColor3 = Color3.fromRGB(100, 100, 100)
+    loadingLbl.Font = Enum.Font.Code
+    loadingLbl.TextSize = 14
+    loadingLbl.ZIndex = 2
+    loadingLbl.Parent = mainFrame
+    local grid = Instance.new("Frame")
+    grid.Size = UDim2.new(0, 500, 0, 250)
+    grid.Position = UDim2.new(0.5, -250, 0, 140)
+    grid.BackgroundTransparency = 1
+    grid.ZIndex = 2
+    grid.Parent = mainFrame
+    local gridLayout = Instance.new("UIGridLayout")
+    gridLayout.CellSize = UDim2.new(0.5, -10, 0, 70)
+    gridLayout.CellPadding = UDim2.new(0, 20, 0, 10)
+    gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    gridLayout.Parent = grid
+    local function createStatCell(order, title, initVal, valColor)
+        local cell = Instance.new("Frame")
+        cell.BackgroundTransparency = 1
+        cell.LayoutOrder = order
+        cell.Parent = grid
+        local tLbl = Instance.new("TextLabel")
+        tLbl.Size = UDim2.new(1, 0, 0, 20)
+        tLbl.BackgroundTransparency = 1
+        tLbl.Text = title
+        tLbl.TextColor3 = Color3.fromRGB(100, 100, 100)
+        tLbl.Font = Enum.Font.Code
+        tLbl.TextSize = 14
+        tLbl.ZIndex = 2
+        tLbl.Parent = cell
+        local vLbl = Instance.new("TextLabel")
+        vLbl.Size = UDim2.new(1, 0, 0, 40)
+        vLbl.Position = UDim2.new(0, 0, 0, 20)
+        vLbl.BackgroundTransparency = 1
+        vLbl.Text = tostring(initVal)
+        vLbl.TextColor3 = valColor or Color3.fromRGB(255, 255, 255)
+        vLbl.Font = Enum.Font.Code
+        vLbl.TextSize = 28
+        vLbl.ZIndex = 2
+        vLbl.Parent = cell
+        return vLbl
+    end
+    local balanceLbl = createStatCell(1, "Balance", "$0")
+    local farmTimeLbl = createStatCell(2, "Farm Time", "00:00:00")
+    local pickedLbl = createStatCell(3, "Picked Up", "0")
+    local soldLbl = createStatCell(4, "Sold", "0")
+    local backpackLbl = createStatCell(5, "In Backpack", "0")
+    local arrowsLbl = createStatCell(6, "Lucky Arrows", "0 / 0")
+    local hopsLbl = createStatCell(7, "Hops", "0")
+    local pingLbl = createStatCell(8, "Ping", "0 ms", Color3.fromRGB(255, 200, 0))
+    local hintLbl = Instance.new("TextLabel")
+    hintLbl.Size = UDim2.new(1, 0, 0, 24)
+    hintLbl.Position = UDim2.new(0, 0, 1, -40)
+    hintLbl.BackgroundTransparency = 1
+    hintLbl.Text = "PRESS L TO CANCEL \"No 3D\""
+    hintLbl.TextColor3 = Color3.fromRGB(150, 150, 150)
+    hintLbl.Font = Enum.Font.Code
+    hintLbl.TextSize = 16
+    hintLbl.ZIndex = 2
+    hintLbl.Parent = bg
+    local startBalance = 0
+    local function getMoney()
+        local m = 0
+        pcall(function()
+            local stats = player:FindFirstChild("PlayerStats")
+            if stats and stats:FindFirstChild("Money") then
+                m = tonumber(stats.Money.Value) or 0
+            end
+        end)
+        return m
+    end
+    task.spawn(function()
+        task.wait(1)
+        startBalance = getMoney()
+    end)
+    threeDOverlay = gui
+    overlayLabels = {
+        earned = earned, balance = balanceLbl, farmTime = farmTimeLbl,
+        picked = pickedLbl, sold = soldLbl, backpack = backpackLbl,
+        arrows = arrowsLbl, hops = hopsLbl, ping = pingLbl
+    }
+    task.spawn(function()
+        while threeDDisabled and threeDOverlay do
+            task.wait(0.5)
+            if not threeDOverlay then break end
+            pcall(function()
+                local cashVal = getMoney()
+                if startBalance == 0 then startBalance = cashVal end
+                local earnedVal = math.max(0, cashVal - startBalance)
+                earned.Text = "+$" .. formatNumber(earnedVal)
+                balanceLbl.Text = "$" .. formatNumber(cashVal)
+                local elapsed = tick() - startFarmTime
+                farmTimeLbl.Text = formatTime(elapsed)
+                pickedLbl.Text = tostring(totalPicked)
+                soldLbl.Text = tostring(totalSoldCount)
+                local bpCount = 0
+                if player.Backpack then bpCount = #player.Backpack:GetChildren() end
+                if player.Character then
+                    for _, c in ipairs(player.Character:GetChildren()) do
+                        if c:IsA("Tool") then bpCount = bpCount + 1 end
+                    end
+                end
+                backpackLbl.Text = tostring(bpCount)
+                local arrowCurrent = countItem("Lucky Arrow")
+                local arrowMax = getMaxAmount("Lucky Arrow")
+                arrowsLbl.Text = tostring(arrowCurrent) .. " / " .. tostring(arrowMax)
+                if game.JobId ~= lastJobId then
+                    hopCount = hopCount + 1
+                    lastJobId = game.JobId
+                end
+                hopsLbl.Text = tostring(hopCount)
+                local ping = 0
+                local stats = game:GetService("Stats")
+                local net = stats and stats.Network
+                if net and net.ServerStatsItem then
+                    local pingItem = net.ServerStatsItem["Data Ping"]
+                    if pingItem then ping = pingItem:GetValue() end
+                end
+                pingLbl.Text = string.format("%d ms", ping)
+            end)
+        end
+    end)
+    local no3DKeyConn
+    no3DKeyConn = UserInputService.InputBegan:Connect(function(input, gpe)
+        if gpe then return end
+        if input.KeyCode == Enum.KeyCode.L then
+            if threeDDisabled then disable3DOff() end
+        end
+    end)
+    table.insert(connections, no3DKeyConn)
+end
+
+local function disable3DOff()
+    threeDDisabled = false
+    if overlayConn then
+        overlayConn:Disconnect()
+        overlayConn = nil
+    end
+    pcall(function()
+        for obj, orig in pairs(transparencyBackup) do
+            if obj and obj.Parent then
+                pcall(function() obj.LocalTransparencyModifier = orig or 0 end)
+            end
+        end
+    end)
+    transparencyBackup = {}
+    if threeDOverlay then
+        threeDOverlay:Destroy()
+        threeDOverlay = nil
+        overlayLabels = nil
+    end
+end
+
+local function set3DOff(state)
+    if state then enable3DOff() else disable3DOff() end
+end
+
+local function enableAnim()
+    local char = player.Character
+    if not char then return end
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    if not humanoid then return end
+    local animator = humanoid:FindFirstChildOfClass("Animator")
+    if not animator then
+        animator = Instance.new("Animator")
+        animator.Parent = humanoid
+    end
+    local anim = Instance.new("Animation")
+    anim.AnimationId = ANIM_ID
+    pcall(function()
+        animTrack = animator:LoadAnimation(anim)
+        animTrack.Priority = Enum.AnimationPriority.Action
+        animTrack.Looped = false
+        animTrack:Play()
+        animTrack.TimePosition = ANIM_START_TIME
+    end)
+    if not animTrack then return end
+    if animConnection then animConnection:Disconnect() end
+    animConnection = animTrack.Stopped:Connect(function()
+        if not autofarmEnabled then return end
+        task.wait(0.05)
+        if animTrack and autofarmEnabled then
+            pcall(function()
+                animTrack:Play()
+                animTrack.TimePosition = ANIM_START_TIME
+            end)
+        end
+    end)
+end
+
+local function disableAnim()
+    if animConnection then
+        animConnection:Disconnect()
+        animConnection = nil
+    end
+    if animTrack then
+        pcall(function() animTrack:Stop() end)
+        animTrack = nil
+    end
+end
+
+local function waitForPickup(item, timeout)
+    timeout = timeout or 5
+    local startTime = tick()
+    while autofarmEnabled do
+        if not item or not item.Parent then return true end
+        if not isItemAvailable(item) then return true end
+        if tick() - startTime >= timeout then return false end
+        task.wait(0.05)
+    end
+    return false
+end
+
+local hpMonitorThread = nil
+local lastHP = 1
+local hpRestartPending = false
+
+local function startHPMonitor()
+    if hpMonitorThread then return end
+    hpMonitorThread = task.spawn(function()
+        while autofarmEnabled do
+            task.wait(0.5)
+            local char = player.Character
+            if not char then continue end
+            local humanoid = char:FindFirstChildOfClass("Humanoid")
+            if not humanoid then continue end
+            local hpPercent = humanoid.Health / humanoid.MaxHealth
+            if hpPercent < 0.05 and lastHP >= 0.05 and not hpRestartPending then
+                hpRestartPending = true
+                task.spawn(function()
+                    task.wait(6)
+                    if autofarmEnabled and not hpRestartPending then return end
+                    if autofarmEnabled then
+                        disableAnim()
+                        task.wait(0.1)
+                        if autofarmEnabled then enableAnim() end
+                    end
+                    hpRestartPending = false
+                end)
+            end
+            lastHP = hpPercent
+        end
+    end)
+end
+
+local function stopHPMonitor()
+    if hpMonitorThread then
+        pcall(function() task.cancel(hpMonitorThread) end)
+        hpMonitorThread = nil
+    end
+    lastHP = 1
+end
+
+local function getLuckyArrowCount()
+    local count = 0
+    if player.Backpack then
+        for _, tool in ipairs(player.Backpack:GetChildren()) do
+            if tool.Name == "Lucky Arrow" then count = count + 1 end
+        end
+    end
+    if player.Character then
+        for _, obj in ipairs(player.Character:GetChildren()) do
+            if obj:IsA("Tool") and obj.Name == "Lucky Arrow" then count = count + 1 end
+        end
+    end
+    return count
+end
+
+local function getPlayerMoney()
+    local m = 0
+    pcall(function()
+        local stats = player:FindFirstChild("PlayerStats")
+        if stats and stats:FindFirstChild("Money") then
+            m = tonumber(stats.Money.Value) or 0
+        end
+    end)
+    return m
+end
+
+local function tryBuyLuckyArrow()
+    if getPlayerMoney() < 75000 then return false end
+    local maxLucky = has2xInventory and 19 or 9
+    if getLuckyArrowCount() >= maxLucky then return false end
+    local btn
+    pcall(function()
+        btn = player.PlayerGui.HUD.Main.Frames.Store.List.ItemShop.List["1x Lucky Arrow"]
+    end)
+    if not btn then return false end
+    pcall(function()
+        if firesignal then
+            firesignal(btn.MouseButton1Click)
+        elseif getconnections then
+            for _, c in ipairs(getconnections(btn.MouseButton1Click)) do
+                if c.Function then c.Function() else c:Fire() end
+            end
+        end
+        if btn.Activated then btn:Activated() end
+    end)
+    return true
+end
+
+local function autoBuyLoop()
+    while autoBuyEnabled do
+        task.wait(1)
+        if autoBuyEnabled then tryBuyLuckyArrow() end
+    end
+end
+
+local function startAutoBuy()
+    if autoBuyThread then return end
+    autoBuyEnabled = true
+    autoBuyThread = task.spawn(autoBuyLoop)
+end
+
+local function stopAutoBuy()
+    autoBuyEnabled = false
+    if autoBuyThread then
+        pcall(function() task.cancel(autoBuyThread) end)
+        autoBuyThread = nil
+    end
+end
+
+local function autofarmLoop()
+    while autofarmEnabled do
+        local char = player.Character
+        if not char or not char:FindFirstChild("HumanoidRootPart") then
+            task.wait(0.3)
+        else
+            local allItems = getAllItems()
+            local collected = false
+            if #allItems > 0 then
+                for _, entry in ipairs(allItems) do
+                    if not autofarmEnabled then break end
+                    if isItemAvailable(entry.item) then
+                        currentTarget = entry.item
+                        lockToPosition(entry.pos)
+                        if cameraInItemEnabled then lockCameraToItem(entry.item) end
+                        collected = true
+                        task.wait(AutofarmConfig.TPSpeed)
+                        local prox = getItemProximityPrompt(entry.item)
+                        if prox then
+                            pcall(function() fireproximityprompt(prox) end)
+                        end
+                        local picked = waitForPickup(entry.item, 5)
+                        if picked then
+                            totalPicked = totalPicked + 1
+                            local itemName = entry.name or entry.item.Name
+                            table.insert(pickedItems, itemName)
+                            lastPickedItem = itemName
+                        end
+                        currentTarget = nil
+                        if cameraInItemEnabled then unlockCamera() end
+                    end
+                end
+            end
+            if not collected and randomTPEnabled then
+                for i = 1, 3 do
+                    if not autofarmEnabled then break end
+                    randomTeleport()
+                    task.wait(AutofarmConfig.TPSpeed)
+                end
+            end
+        end
+        task.wait(0.1)
+    end
+end
+
+local function startAutofarm()
+    if autofarmEnabled then return end
+    autofarmEnabled = true
+    totalTPs = 0
+    totalPicked = 0
+    pickedItems = {}
+    lastPickedItem = "—"
+    enableAnim()
+    startHPMonitor()
+    farmCoroutine = task.spawn(autofarmLoop)
+    sendAutofarmWebhook("**Autofarm: ВКЛЮЧЕН** | Ник: " .. player.Name .. " | Игра: " .. game.PlaceId)
+end
+
+local function stopAutofarm()
+    if not autofarmEnabled then return end
+    autofarmEnabled = false
+    unlockPosition()
+    unlockCamera()
+    disableAnim()
+    currentTarget = nil
+    sendAutofarmWebhook("**Autofarm: ВЫКЛЮЧЕН** | Ник: " .. player.Name .. " | Собрано: " .. totalPicked .. " | ТП: " .. totalTPs)
+end
+
+local function setNoclip(state)
+    noclipEnabled = state
+    if state then enableNoclip() else disableNoclip() end
+end
+
+local function setRandomTP(state)
+    randomTPEnabled = state
+end
+
+local function setWeather(value)
+    task.spawn(function()
+        pcall(function()
+            local weather = workspace:WaitForChild("Weather", 15)
+            if weather and weather:IsA("StringValue") then
+                weather.Value = value
+            end
+        end)
+    end)
+end
+
+local function doServerHop()
+    local servers = {}
+    pcall(function()
+        local url = "https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100"
+        local data = HttpService:JSONDecode(game:HttpGet(url))
+        for _, s in ipairs(data.data) do
+            if s.playing < s.maxPlayers and s.id ~= game.JobId then
+                table.insert(servers, s.id)
+            end
+        end
+    end)
+    if #servers > 0 then
+        local chosen = servers[math.random(1, #servers)]
+        TeleportService:TeleportToPlaceInstance(game.PlaceId, chosen, player)
+    else
+        TeleportService:Teleport(game.PlaceId, player)
+    end
+end
+
+local function startServerHop()
+    if hopConnection then task.cancel(hopConnection) end
+    hopConnection = task.spawn(function()
+        while AutofarmConfig.ServerHop do
+            task.wait(300)
+            if AutofarmConfig.ServerHop then doServerHop() end
+        end
+    end)
+end
+
+local function doAutoReconnect()
+    pcall(function()
+        if writefile then
+            writefile("void_yba_rejoined.flag", tostring(tick()))
+        end
+    end)
+    local success = pcall(function()
+        TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
+    end)
+    if not success then
+        pcall(function()
+            TeleportService:Teleport(game.PlaceId, player)
+        end)
+    end
+end
+
+local function startAutoReconnect()
+    if autoReconnectThread then task.cancel(autoReconnectThread) end
+    autoReconnectThread = task.spawn(function()
+        while autoReconnectEnabled do
+            task.wait(300)
+            if autoReconnectEnabled then doAutoReconnect() end
+        end
+    end)
+end
+
+local function stopAutoReconnect()
+    autoReconnectEnabled = false
+    if autoReconnectThread then
+        pcall(function() task.cancel(autoReconnectThread) end)
+        autoReconnectThread = nil
+    end
+end
+
+local function ForceClick(optionName)
+    local DialogueGui = player.PlayerGui:FindFirstChild("DialogueGui")
+    if not DialogueGui then return end
+    local Frame = DialogueGui:FindFirstChild("Frame")
+    if not Frame then return end
+    local Options = Frame:FindFirstChild("Options")
+    if not Options then return end
+    local Option = Options:FindFirstChild(optionName)
+    if not Option then return end
+    local TextButton = Option:FindFirstChild("TextButton")
+    if not TextButton or not TextButton.Visible then return end
+    for _, connection in pairs(getconnections(TextButton.MouseButton1Click)) do
+        if connection.Function then
+            pcall(function() connection.Function() end)
+        else
+            pcall(function() connection:Fire() end)
+        end
+    end
+    pcall(function() TextButton:Activated() end)
+end
+
+local function normalizeText(text)
+    text = tostring(text or ""):lower()
+    text = text:gsub("[%c%p]", " ")
+    text = text:gsub("%s+", " ")
+    return text:match("^%s*(.-)%s*$") or ""
+end
+
+local function findMerchantPrompt()
+    local char = player.Character
+    if not char then return nil end
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("ProximityPrompt") then
+            local parent = obj.Parent
+            local matched = false
+            local depth = 0
+            while parent and parent ~= workspace and depth < 6 do
+                if tostring(parent.Name):lower():find("merchant", 1, true) then
+                    matched = true
+                    break
+                end
+                parent = parent.Parent
+                depth = depth + 1
+            end
+            local otext = normalizeText(obj.ObjectText)
+            local atext = normalizeText(obj.ActionText)
+            if matched or otext:find("merchant", 1, true) or atext:find("merchant", 1, true) then
+                return obj
+            end
+        end
+    end
+    return nil
+end
+
+local function equipSellTool(itemName)
+    local char = player.Character
+    if not char then return nil end
+    local hum = char:FindFirstChildWhichIsA("Humanoid")
+    if not hum then return nil end
+    local tool = player.Backpack:FindFirstChild(itemName)
+    if not tool then tool = char:FindFirstChild(itemName) end
+    if not tool then return nil end
+    if tool.Parent == player.Backpack then
+        local ok = pcall(function() hum:EquipTool(tool) end)
+        if not ok then return nil end
+        task.wait(0.15)
+    end
+    local deadline = tick() + 1
+    while tool.Parent ~= char and tick() < deadline do task.wait() end
+    return tool
+end
+
+local function startAutoSell()
+    if autoSellLoopThread then return end
+    autoSellLoopThread = task.spawn(function()
+        while AutofarmConfig.AutoSell do
+            task.wait(0.1)
+            local DialogueGui = player.PlayerGui:FindFirstChild("DialogueGui")
+            if not DialogueGui then
+                local char = player.Character
+                if char and char:FindFirstChild("HumanoidRootPart") then
+                    local equipped = false
+                    for _, itemName in ipairs(SELL_ITEMS_DEFAULT) do
+                        if AutoSellItems[itemName] and countItem(itemName) > 0 then
+                            equipSellTool(itemName)
+                            equipped = true
+                            break
+                        end
+                    end
+                    if equipped then
+                        local prompt = findMerchantPrompt()
+                        if prompt then
+                            pcall(function() fireproximityprompt(prompt) end)
+                        end
+                        task.wait(0.5)
+                    end
+                end
+            else
+                local targetOption = "Option1"
+                if currentClickCount >= 2 then targetOption = "Option5" end
+                local Options = DialogueGui.Frame and DialogueGui.Frame:FindFirstChild("Options")
+                if Options and Options:FindFirstChild(targetOption) then
+                    ForceClick(targetOption)
+                    if targetOption == "Option1" then
+                        currentClickCount = currentClickCount + 1
+                    elseif targetOption == "Option5" then
+                        currentClickCount = 0
+                    end
+                    task.wait(0.3)
+                end
+            end
+        end
+    end)
+end
+
+local function stopAutoSell()
+    if autoSellLoopThread then
+        pcall(function() task.cancel(autoSellLoopThread) end)
+        autoSellLoopThread = nil
+    end
+    currentClickCount = 0
+end
+
+local function autoStealLoop()
+    while true do
+        task.wait(0.05)
+        if autoStealEnabled then
+            pcall(function()
+                local char = player.Character
+                if not char then return end
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                if not hrp then return end
+                for _, plr in ipairs(Players:GetPlayers()) do
+                    if plr ~= player and plr.Character then
+                        local money = plr.Character:FindFirstChild("Money")
+                        if money and money:IsA("BasePart") then
+                            firetouchinterest(hrp, money, 0)
+                            firetouchinterest(hrp, money, 1)
+                        end
+                    end
+                end
+            end)
+        end
+    end
+end
+
+local function startAutoSteal()
+    if autoStealThread then return end
+    autoStealThread = task.spawn(autoStealLoop)
+end
+
+local function applyFPSCap(cap)
+    if setfpscap then pcall(setfpscap, cap) end
+end
+
+local function applyRenderDistance(dist)
+    pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+    pcall(function() workspace.StreamingTargetRadius = dist * 100 end)
+end
+
+local function removeTreesAndBushes()
+    task.spawn(function()
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj.Name == "Tree" or obj.Name == "Bush" then obj:Destroy() end
+            task.wait()
+        end
+    end)
+end
+
+local function setLowGraphics(state)
+    pcall(function()
+        if state then
+            settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+            Lighting.GlobalShadows = false
+            Lighting.FogEnd = 0
+            Lighting.Brightness = 0
+        else
+            settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic
+            Lighting.GlobalShadows = true
+            Lighting.FogEnd = 100000
+            Lighting.Brightness = 2
+        end
+    end)
+end
+
+local function setDisableShadows(state)
+    pcall(function()
+        for _, obj in ipairs(Lighting:GetChildren()) do
+            if obj:IsA("SunRaysEffect") or obj:IsA("BloomEffect") or obj:IsA("BlurEffect") or obj:IsA("ColorCorrectionEffect") then
+                obj.Enabled = not state
+            end
+        end
+        if state then Lighting.GlobalShadows = false else Lighting.GlobalShadows = true end
+    end)
+end
+
+local function setRemoveParticles(state)
+    pcall(function()
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Smoke") or obj:IsA("Fire") then
+                obj.Enabled = not state
+            end
+        end
+    end)
+end
+
+local function setForceSunny(state)
+    pcall(function()
+        local weather = workspace:FindFirstChild("Weather")
+        if weather and weather:IsA("StringValue") and state then
+            weather.Value = "Sunny"
+        end
+    end)
+end
+
+local function compressTextures(obj)
+    if obj:IsA("BasePart") then
+        obj.Material = Enum.Material.SmoothPlastic
+    elseif obj:IsA("MeshPart") then
+        obj.TextureID = ""
+    elseif obj:IsA("Decal") or obj:IsA("Texture") then
+        obj.Transparency = 1
+    end
+end
+
+local function applyCompressTextures()
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        compressTextures(obj)
+    end
+    workspace.DescendantAdded:Connect(compressTextures)
+end
+
+local function makeLowPoly(part)
+    if not part:IsA("MeshPart") and not part:IsA("Part") then return end
+    part.Material = Enum.Material.SmoothPlastic
+    part.Reflectance = 0
+    part.CastShadow = false
+    if part:IsA("MeshPart") then
+        part.RenderFidelity = Enum.RenderFidelity.Performance
+        part.TextureID = ""
+        part.CollisionFidelity = Enum.CollisionFidelity.Box
+    end
+    for _, child in ipairs(part:GetChildren()) do
+        if child:IsA("SurfaceAppearance") then child:Destroy() end
+        if child:IsA("Decal") or child:IsA("Texture") then child.Transparency = 1 end
+    end
+    if part:IsA("BasePart") then
+        part.Size = part.Size * 0.99
+    end
+end
+
+local function applyMakeLowPoly()
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj:IsA("MeshPart") or obj:IsA("Part") then
+            pcall(makeLowPoly, obj)
+        end
+    end
+    Workspace.DescendantAdded:Connect(function(obj)
+        if obj:IsA("MeshPart") or obj:IsA("Part") then
+            pcall(makeLowPoly, obj)
+        end
+    end)
+end
+
+local AutofarmSection1 = AutofarmTab:Section({ Title = "Farm Controls" })
+AutofarmSection1:Toggle({ Title = "Autofarm", Value = false, Callback = function(v)
+    if v then startAutofarm() else stopAutofarm() end
+end })
+AutofarmSection1:Toggle({ Title = "Camera Noclip", Value = false, Callback = function(v) setCameraNoclip(v) end })
+AutofarmSection1:Toggle({ Title = "3D OFF (AFK Farm)", Value = false, Callback = function(v) set3DOff(v) end })
+AutofarmSection1:Toggle({ Title = "Camera in Item", Value = AutofarmConfig.CameraInItem, Callback = function(v)
+    AutofarmConfig.CameraInItem = v
+    saveAutofarmConfig()
+    setCameraInItem(v)
+end })
+AutofarmSection1:Toggle({ Title = "Random TP", Value = true, Callback = function(v) setRandomTP(v) end })
+AutofarmSection1:Toggle({ Title = "Auto Steal Money", Value = true, Callback = function(v) autoStealEnabled = v end })
+AutofarmSection1:Toggle({ Title = "Auto Buy Lucky Arrow", Value = false, Callback = function(v)
+    if v then startAutoBuy() else stopAutoBuy() end
+end })
+AutofarmSection1:Toggle({ Title = "Server Hop (5 min)", Value = false, Callback = function(v)
+    AutofarmConfig.ServerHop = v
+    saveAutofarmConfig()
+    if v then startServerHop() end
+end })
+AutofarmSection1:Toggle({ Title = "Auto Reconnect (5 min)", Value = false, Callback = function(v)
+    autoReconnectEnabled = v
+    if v then startAutoReconnect() else stopAutoReconnect() end
+end })
+
+local AutofarmSection2 = AutofarmTab:Section({ Title = "TP Settings" })
+AutofarmSection2:Slider({ Title = "TP Cooldown (s)", Min = 0, Max = 1, Step = 0.01, Default = AutofarmConfig.TPCooldown or 0.15, Callback = function(v)
+    TPCooldownValue = v
+    AutofarmConfig.TPCooldown = v
+    saveAutofarmConfig()
+end })
+AutofarmSection2:Slider({ Title = "TP Offset", Min = 0, Max = 40, Step = 1, Default = AutofarmConfig.TPOffset, Callback = function(v)
+    AutofarmConfig.TPOffset = v
+    saveAutofarmConfig()
+end })
+AutofarmSection2:Slider({ Title = "TP Speed (s)", Min = 0.8, Max = 1.2, Step = 0.01, Default = AutofarmConfig.TPSpeed, Callback = function(v)
+    AutofarmConfig.TPSpeed = math.floor(v * 100) / 100
+    saveAutofarmConfig()
+end })
+
+local AutofarmSection3 = AutofarmTab:Section({ Title = "Optimization" })
+AutofarmSection3:Slider({ Title = "FPS Cap", Min = 30, Max = 240, Step = 1, Default = AutofarmConfig.FPSCap, Callback = function(v)
+    AutofarmConfig.FPSCap = v
+    applyFPSCap(v)
+    saveAutofarmConfig()
+end })
+AutofarmSection3:Slider({ Title = "Render Distance", Min = 1, Max = 20, Step = 1, Default = AutofarmConfig.RenderDistance, Callback = function(v)
+    AutofarmConfig.RenderDistance = v
+    applyRenderDistance(v)
+    saveAutofarmConfig()
+end })
+AutofarmSection3:Toggle({ Title = "Remove Trees/Bushes", Value = AutofarmConfig.RemoveTrees, Callback = function(v)
+    AutofarmConfig.RemoveTrees = v
+    if v then removeTreesAndBushes() end
+    saveAutofarmConfig()
+end })
+AutofarmSection3:Toggle({ Title = "Low Graphics", Value = AutofarmConfig.OptLowGraphics, Callback = function(v)
+    AutofarmConfig.OptLowGraphics = v
+    setLowGraphics(v)
+    saveAutofarmConfig()
+end })
+AutofarmSection3:Toggle({ Title = "Disable Shadows/Effects", Value = AutofarmConfig.OptDisableShadows, Callback = function(v)
+    AutofarmConfig.OptDisableShadows = v
+    setDisableShadows(v)
+    saveAutofarmConfig()
+end })
+AutofarmSection3:Toggle({ Title = "Remove Particles", Value = AutofarmConfig.OptRemoveParticles, Callback = function(v)
+    AutofarmConfig.OptRemoveParticles = v
+    setRemoveParticles(v)
+    saveAutofarmConfig()
+end })
+AutofarmSection3:Toggle({ Title = "Force Sunny Weather", Value = AutofarmConfig.OptRemoveWeather, Callback = function(v)
+    AutofarmConfig.OptRemoveWeather = v
+    setForceSunny(v)
+    saveAutofarmConfig()
+end })
+AutofarmSection3:Toggle({ Title = "Compress Textures", Value = false, Callback = function(v)
+    if v then applyCompressTextures() end
+end })
+AutofarmSection3:Toggle({ Title = "Low Poly / No Textures", Value = false, Callback = function(v)
+    if v then applyMakeLowPoly() end
+end })
+AutofarmSection3:Button({ Title = "Apply All Optimizations", Callback = function()
+    applyFPSCap(AutofarmConfig.FPSCap)
+    applyRenderDistance(AutofarmConfig.RenderDistance)
+    if AutofarmConfig.RemoveTrees then removeTreesAndBushes() end
+    setLowGraphics(AutofarmConfig.OptLowGraphics)
+    setDisableShadows(AutofarmConfig.OptDisableShadows)
+    setRemoveParticles(AutofarmConfig.OptRemoveParticles)
+    setForceSunny(AutofarmConfig.OptRemoveWeather)
+end })
+
+local AutofarmSection4 = AutofarmTab:Section({ Title = "Auto Sell" })
+AutofarmSection4:Toggle({ Title = "Auto Sell Loop", Value = AutofarmConfig.AutoSell, Callback = function(v)
+    AutofarmConfig.AutoSell = v
+    saveAutofarmConfig()
+    if v then startAutoSell() else stopAutoSell() end
+end })
+AutofarmSection4:Input({ Title = "Webhook URL", Value = AutofarmConfig.WebhookURL or "", Placeholder = "https://discord.com/api/webhooks/...", Callback = function(text)
+    AutofarmConfig.WebhookURL = text
+    saveAutofarmConfig()
+end })
+AutofarmSection4:Button({ Title = "Test Webhook", Callback = function()
+    if AutofarmConfig.WebhookURL and AutofarmConfig.WebhookURL ~= "" then
+        sendAutofarmWebhook("**ТЕСТ ВЕБХУКА** | Ник: " .. player.Name)
+        Window:Notify({ Title = "Pride Hub", Content = "Webhook sent!", Duration = 3 })
+    else
+        Window:Notify({ Title = "Pride Hub", Content = "Webhook URL is empty!", Duration = 3 })
+    end
+end })
+
+for _, itemName in ipairs(SELL_ITEMS_DEFAULT) do
+    AutofarmSection4:Toggle({ Title = "Sell: " .. itemName, Value = AutoSellItems[itemName] ~= false, Callback = function(v)
+        AutoSellItems[itemName] = v
+        saveAutofarmConfig()
+    end })
+end
+
+local AutofarmSection5 = AutofarmTab:Section({ Title = "Collect Items" })
+AutofarmSection5:Button({ Title = "ALL ON", Callback = function()
+    for _, itemName in ipairs(SELL_ITEMS_DEFAULT) do AutoCollectItems[itemName] = true end
+    saveAutofarmConfig()
+    Window:Notify({ Title = "Pride Hub", Content = "All collect items ON", Duration = 2 })
+end })
+AutofarmSection5:Button({ Title = "ALL OFF", Callback = function()
+    for _, itemName in ipairs(SELL_ITEMS_DEFAULT) do AutoCollectItems[itemName] = false end
+    saveAutofarmConfig()
+    Window:Notify({ Title = "Pride Hub", Content = "All collect items OFF", Duration = 2 })
+end })
+for _, itemName in ipairs(SELL_ITEMS_DEFAULT) do
+    AutofarmSection5:Toggle({ Title = "Collect: " .. itemName, Value = AutoCollectItems[itemName] ~= false, Callback = function(v)
+        AutoCollectItems[itemName] = v
+        saveAutofarmConfig()
+    end })
+end
+
+-- Stand Farm Logic
+local StandFarm = {}
+StandFarm.Enabled = false
+StandFarm.WantedStands = {}
+StandFarm.PityTarget = 0
+StandFarm.UseRedeemed = false
+StandFarm.KeepAnyShiny = false
+StandFarm.Delay = 0.25
+
+local function countItemSF(name)
+    local count = 0
+    local bp = player:FindFirstChild("Backpack")
+    if bp then
+        for _, v in ipairs(bp:GetChildren()) do
+            if v:IsA("Tool") and v.Name == name then count += 1 end
+        end
+    end
+    local char = player.Character
+    if char then
+        for _, v in ipairs(char:GetChildren()) do
+            if v:IsA("Tool") and v.Name == name then count += 1 end
+        end
+    end
+    return count
+end
+
+local function findToolSF(name)
+    local char = player.Character
+    if char then
+        local t = char:FindFirstChild(name)
+        if t and t:IsA("Tool") then return t end
+    end
+    local bp = player:FindFirstChild("Backpack")
+    if bp then
+        local t = bp:FindFirstChild(name)
+        if t and t:IsA("Tool") then return t end
+    end
+    return nil
+end
+
+local function equipToolSF(tool)
+    if not tool or not tool.Parent then return false end
+    local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+    if not hum then return false end
+    if tool.Parent == player.Character then return true end
+    pcall(function() hum:EquipTool(tool) end)
+    task.wait(0.05)
+    return tool.Parent == player.Character
+end
+
+local function hasStandSF()
+    local ps = player:FindFirstChild("PlayerStats")
+    if not ps then return false end
+    local stand = ps:FindFirstChild("Stand")
+    return stand and stand.Value ~= "None"
+end
+
+local function getStandNameSF()
+    local ps = player:FindFirstChild("PlayerStats")
+    if not ps then return "" end
+    local stand = ps:FindFirstChild("Stand")
+    return stand and stand.Value or ""
+end
+
+local function getPityCountSF()
+    local ps = player:FindFirstChild("PlayerStats")
+    if not ps then return 0 end
+    local p = ps:FindFirstChild("PityCount")
+    return p and tonumber(p.Value) or 0
+end
+
+local function checkShinySF()
+    local char = player.Character
+    if not char then return nil end
+    local rf = char:FindFirstChild("RemoteFunction")
+    if not rf then return nil end
+    local ok, res = pcall(function()
+        return rf:InvokeServer("ReturnStandSkin", "Stand")
+    end)
+    if ok then return res end
+    return nil
+end
+
+local function learnSkillsSF()
+    local char = player.Character
+    if not char then return end
+    local rf = char:FindFirstChild("RemoteFunction")
+    if not rf then return end
+    local skills = {"Agility I", "Agility II", "Agility III", "Worthiness"}
+    for _, s in ipairs(skills) do
+        pcall(function()
+            rf:InvokeServer("LearnSkill", {Skill = s, SkillTreeType = "Character"})
+        end)
+    end
+end
+
+local function clickDialogueOptionSF()
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return end
+    local gui = pg:FindFirstChild("DialogueGui")
+    if not gui then return end
+    local frame = gui:FindFirstChild("Frame")
+    local options = frame and frame:FindFirstChild("Options")
+    local opt = options and options:FindFirstChild("Option1")
+    if opt then
+        pcall(function()
+            for _, conn in pairs(getconnections(opt.MouseButton1Click)) do
+                conn:Fire()
+            end
+        end)
+    end
+    if not options or not options:FindFirstChild("Option1") then
+        pcall(function()
+            VirtualInputManager:SendMouseButtonEvent(0, 8, 0, true, game, 1)
+        end)
+    end
+end
+
+local function waitForDialogueSF(timeout)
+    local t = tick()
+    while tick() - t < (timeout or 5) do
+        local pg = player:FindFirstChild("PlayerGui")
+        if pg and pg:FindFirstChild("DialogueGui") then return true end
+        task.wait(0.05)
+    end
+    return false
+end
+
+local function closeDialogueSF(timeout)
+    local t = tick()
+    while tick() - t < (timeout or 5) do
+        local pg = player:FindFirstChild("PlayerGui")
+        local gui = pg and pg:FindFirstChild("DialogueGui")
+        if not gui then return true end
+        local frame = gui:FindFirstChild("Frame")
+        local options = frame and frame:FindFirstChild("Options")
+        local opt = options and options:FindFirstChild("Option1")
+        if opt then
+            pcall(function()
+                for _, conn in pairs(getconnections(opt.MouseButton1Click)) do
+                    conn:Fire()
+                end
+            end)
+        else
+            pcall(function()
+                VirtualInputManager:SendMouseButtonEvent(0, 8, 0, true, game, 1)
+            end)
+        end
+        task.wait(0.05)
+    end
+    return false
+end
+
+local function useItemSF(itemName)
+    local tool = findToolSF(itemName)
+    if not tool then return false end
+    equipToolSF(tool)
+    task.wait(0.1)
+    local t = tick()
+    while tick() - t < 3 do
+        clickDialogueOptionSF()
+        if waitForDialogueSF(0.2) then break end
+        task.wait(0.05)
+    end
+    task.wait(0.2)
+    closeDialogueSF(3)
+    task.wait(0.15)
+    return true
+end
+
+function StandFarm.SetWanted(list)
+    StandFarm.WantedStands = {}
+    for _, name in ipairs(list) do
+        StandFarm.WantedStands[name] = true
+    end
+end
+
+function StandFarm.Toggle(state)
+    StandFarm.Enabled = state == true
+    if StandFarm.Enabled then
+        task.spawn(StandFarm.Loop)
+    end
+end
+
+function StandFarm.Loop()
+    while StandFarm.Enabled do
+        if hasStandSF() then
+            local stand = getStandNameSF()
+            if StandFarm.WantedStands[stand] then
+                Window:Notify({Title="Stand Farm", Content="Got wanted stand: " .. stand})
+                StandFarm.Enabled = false
+                break
+            end
+            if StandFarm.KeepAnyShiny then
+                local shiny = checkShinySF()
+                if shiny and shiny ~= "None" and shiny ~= "nil" then
+                    Window:Notify({Title="Stand Farm", Content="Got shiny: " .. shiny})
+                    StandFarm.Enabled = false
+                    break
+                end
+            end
+        end
+
+        if StandFarm.PityTarget > 0 and getPityCountSF() >= StandFarm.PityTarget then
+            player:Kick("Reached Pity Target")
+            break
+        end
+
+        if countItemSF("Mysterious Arrow") == 0 or countItemSF("Rokakaka") == 0 then
+            Window:Notify({Title="Stand Farm", Content="No arrows/rokas, need farm"})
+            task.wait(1)
+        end
+
+        if not hasStandSF() then
+            if countItemSF("Mysterious Arrow") > 0 then
+                learnSkillsSF()
+                useItemSF("Mysterious Arrow")
+            else
+                task.wait(0.5)
+            end
+        else
+            if not StandFarm.WantedStands[getStandNameSF()] then
+                if countItemSF("Rokakaka") > 0 then
+                    useItemSF("Rokakaka")
+                else
+                    task.wait(0.5)
+                end
+            end
+        end
+        task.wait(StandFarm.Delay)
+    end
+end
+
+local StandFarmSection = StandFarmTab:Section({ Title = "Stand Farm Settings" })
+StandFarmSection:Toggle({ Title = "Enable Stand Farm", Value = false, Callback = function(v)
+    StandFarm.Toggle(v)
+end })
+StandFarmSection:Toggle({ Title = "Keep Any Shiny", Value = false, Callback = function(v)
+    StandFarm.KeepAnyShiny = v
+end })
+StandFarmSection:Slider({ Title = "Pity Target (0 = off)", Min = 0, Max = 500, Step = 1, Default = 0, Callback = function(v)
+    StandFarm.PityTarget = v
+end })
+StandFarmSection:Slider({ Title = "Delay (s)", Min = 0.1, Max = 2, Step = 0.05, Default = 0.25, Callback = function(v)
+    StandFarm.Delay = v
+end })
+
+local wantedStandsList = {"Star Platinum", "The World", "Killer Queen", "Gold Experience", "King Crimson", "Crazy Diamond", "Purple Haze", "D4C", "Made in Heaven", "Tusk ACT 4"}
+StandFarmSection:Dropdown({
+    Title = "Wanted Stands",
+    Values = wantedStandsList,
+    Multi = true,
+    Callback = function(selected)
+        StandFarm.SetWanted(selected)
+    end
+})
 
 local ESP = {}
 local Chams = {}
 
 local function updateESP(p)
     if p == player then return end
-    
     if not config.ESP_Enabled then
         if ESP[p] then ESP[p]:Destroy() ESP[p] = nil end
         if Chams[p] then Chams[p]:Destroy() Chams[p] = nil end
         return
     end
-
     local char = p.Character
     if not char then return end
     local head = char:FindFirstChild("Head")
     if not head then return end
-
     if not ESP[p] or not ESP[p].Parent then
         if ESP[p] then ESP[p]:Destroy() end
         local box = Instance.new("BillboardGui")
@@ -1271,7 +3273,6 @@ local function updateESP(p)
         box.StudsOffset = Vector3.new(0, 3, 0)
         box.AlwaysOnTop = true
         box.Parent = head
-        
         local text = Instance.new("TextLabel")
         text.Size = UDim2.new(1, 0, 1, 0)
         text.BackgroundTransparency = 1
@@ -1280,7 +3281,6 @@ local function updateESP(p)
         text.TextSize = 14
         text.Font = Enum.Font.GothamBold
         text.Parent = box
-        
         local stunFrame = Instance.new("Frame")
         stunFrame.Name = "StunIndicator"
         stunFrame.Size = UDim2.new(0, 20, 0, 20)
@@ -1288,10 +3288,8 @@ local function updateESP(p)
         stunFrame.BackgroundColor3 = Color3.fromRGB(0, 255, 0)
         stunFrame.Visible = false
         stunFrame.Parent = box
-        
         ESP[p] = box
     end
-
     if config.ESP_Chams then
         if not Chams[p] or not Chams[p].Parent then
             if Chams[p] then Chams[p]:Destroy() end
@@ -1301,7 +3299,6 @@ local function updateESP(p)
             hl.FillTransparency = 0.5
             hl.OutlineTransparency = config.ESP_ChamsOutline and 0 or 1
             Chams[p] = hl
-            
             for _, part in ipairs(char:GetDescendants()) do
                 if part:IsA("BasePart") then
                     local decal = part:FindFirstChild("PrideChamDecal")
@@ -1347,7 +3344,6 @@ local function updateESPText()
                     end
                 end
                 txt.Text = s
-
                 if config.ESP_StunnedIndicator and stunFrame then
                     local isStunned = false
                     local tHum = p.Character:FindFirstChildOfClass("Humanoid")
@@ -1355,15 +3351,11 @@ local function updateESPText()
                         for _, track in ipairs(tHum:GetPlayingAnimationTracks()) do
                             local id = tostring(track.Animation.AnimationId)
                             for stunId, _ in pairs(StunAnimIds) do
-                                if id:find(stunId) then
-                                    isStunned = true
-                                    break
-                                end
+                                if id:find(stunId) then isStunned = true break end
                             end
                             if isStunned then break end
                         end
                     end
-                    
                     if not isStunned then
                         local standMorph = p.Character:FindFirstChild("StandMorph") or (Workspace:FindFirstChild("Living") and Workspace.Living:FindFirstChild(p.Name) and Workspace.Living[p.Name]:FindFirstChild("StandMorph"))
                         if standMorph then
@@ -1372,17 +3364,13 @@ local function updateESPText()
                                 for _, track in ipairs(sHum:GetPlayingAnimationTracks()) do
                                     local id = tostring(track.Animation.AnimationId)
                                     for stunId, _ in pairs(StunAnimIds) do
-                                        if id:find(stunId) then
-                                            isStunned = true
-                                            break
-                                        end
+                                        if id:find(stunId) then isStunned = true break end
                                     end
                                     if isStunned then break end
                                 end
                             end
                         end
                     end
-                    
                     stunFrame.Visible = true
                     stunFrame.BackgroundColor3 = isStunned and Color3.fromRGB(255, 0, 0) or Color3.fromRGB(0, 255, 0)
                 elseif stunFrame then
@@ -1393,14 +3381,14 @@ local function updateESPText()
     end
 end
 
-Players.PlayerAdded:Connect(function(p) 
-    p.CharacterAdded:Connect(function() 
+Players.PlayerAdded:Connect(function(p)
+    p.CharacterAdded:Connect(function()
         task.wait(0.1)
-        updateESP(p) 
-    end) 
+        updateESP(p)
+    end)
 end)
 
-Players.PlayerRemoving:Connect(function(p) 
+Players.PlayerRemoving:Connect(function(p)
     if ESP[p] then ESP[p]:Destroy() ESP[p] = nil end
     if Chams[p] then Chams[p]:Destroy() Chams[p] = nil end
 end)
@@ -1515,7 +3503,7 @@ end)
 
 task.spawn(function()
     while task.wait(1) do
-        if config.ESP_Enabled then 
+        if config.ESP_Enabled then
             for _, p in ipairs(Players:GetPlayers()) do updateESP(p) end
             updateESPText()
         else
@@ -1594,29 +3582,24 @@ end
 local function checkBarrage()
     if not config.AutoBarrage_Enabled then return end
     if isPlayerHoldingE or isDelayActive or autoBlocking then return end
-    
     local char = player.Character
     if not char then return end
     local hrp = char:FindFirstChild("HumanoidRootPart")
     local hum = char:FindFirstChildOfClass("Humanoid")
     if not hrp or not hum then return end
-
     local dist = config.AutoBarrage_Dist
     local blockTime = config.AutoBarrage_Time
-
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= player and p.Character then
             local tHrp = p.Character:FindFirstChild("HumanoidRootPart")
             if tHrp and (tHrp.Position - hrp.Position).Magnitude <= dist then
                 local isBarrage = false
                 local tHum = p.Character:FindFirstChildOfClass("Humanoid")
-                
                 if tHum then
                     for _, track in ipairs(tHum:GetPlayingAnimationTracks()) do
                         if tostring(track.Animation.AnimationId):find("6696150108") then isBarrage = true break end
                     end
                 end
-                
                 local standMorph = p.Character:FindFirstChild("StandMorph") or (Workspace:FindFirstChild("Living") and Workspace.Living:FindFirstChild(p.Name) and Workspace.Living[p.Name]:FindFirstChild("StandMorph"))
                 if standMorph and not isBarrage then
                     local sHum = standMorph:FindFirstChildOfClass("Humanoid")
@@ -1626,23 +3609,18 @@ local function checkBarrage()
                         end
                     end
                 end
-
                 if isBarrage then
                     barrageTarget = tHrp
                     isDelayActive = true
-                    
                     task.delay(config.AutoBarrage_Ping / 1000, function()
                         if isPlayerHoldingE or not config.AutoBarrage_Enabled then
                             isDelayActive = false
                             return
                         end
-                        
                         autoBlocking = true
                         autoBlockEnd = tick() + blockTime
                         BTRect.Visible = true
-                        
                         pcall(function() firetouchinterest(hrp, char.HumanoidRootPart, 0) end)
-                        
                         if config.AutoBarrage_AutoAim and barrageTarget then
                             originalAutoRotate = hum.AutoRotate
                             hum.AutoRotate = false
@@ -1659,27 +3637,17 @@ local function checkBarrage()
                             end)
                             table.insert(connections, aimConn)
                         end
-                        
                         if blockConn then blockConn:Disconnect() end
                         blockConn = RunService.Heartbeat:Connect(function()
-                            if autoBlocking and not isPlayerHoldingE then
-                                forceHoldE()
-                            end
+                            if autoBlocking and not isPlayerHoldingE then forceHoldE() end
                         end)
-                        
                         task.delay(blockTime, function()
                             if blockConn then blockConn:Disconnect() blockConn = nil end
-                            if not isPlayerHoldingE then
-                                forceReleaseE()
-                            end
+                            if not isPlayerHoldingE then forceReleaseE() end
                             autoBlocking = false
                             isDelayActive = false
                             BTRect.Visible = false
-                            
-                            if config.AutoBarrage_AutoAim and hum then
-                                hum.AutoRotate = originalAutoRotate
-                            end
-                            
+                            if config.AutoBarrage_AutoAim and hum then hum.AutoRotate = originalAutoRotate end
                             if aimConn then aimConn:Disconnect() end
                             barrageTarget = nil
                         end)
@@ -1694,100 +3662,163 @@ end
 local function checkAutoBlock()
     if not config.AutoBlock_Enabled then return end
     if autoBlockBusy then return end
-    if tick() - autoBlockLastTime < autoBlockCooldown then return end
-
     local char = player.Character
     if not char then return end
     local myHrp = char:FindFirstChild("HumanoidRootPart")
     if not myHrp then return end
-
     local scanRadius = config.AutoBlock_Radius or 15
-
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= player and p.Character and not friendsList[p.UserId] then
-            local tHrp = p.Character:FindFirstChild("HumanoidRootPart")
-            if tHrp and (tHrp.Position - myHrp.Position).Magnitude <= scanRadius then
-                local matched = nil
-                local matchedId = nil
-
-                local tHum = p.Character:FindFirstChildOfClass("Humanoid")
-                if tHum then
-                    for _, track in ipairs(tHum:GetPlayingAnimationTracks()) do
-                        local id = tostring(track.Animation.AnimationId)
-                        for animId, timing in pairs(AutoBlockTimings) do
-                            if id:find(animId) then
-                                matched = timing
-                                matchedId = animId
-                                break
+    local function scanAnimator(animator, rootPart, ownerKey, isFriendOwner)
+        if not animator or not animator.Parent then return false end
+        local ok, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
+        if not ok or not tracks then return false end
+        for _, track in ipairs(tracks) do
+            local id = ""
+            pcall(function()
+                if track.Animation then id = tostring(track.Animation.AnimationId) end
+            end)
+            if id ~= "" then
+                for animId, timing in pairs(AutoBlockTimings) do
+                    if id:find(animId) then
+                        if isFriendOwner and ignoreFriends then return false end
+                        local remaining = (track.Length or 0) - (track.TimePosition or 0)
+                        if remaining > 0.05 then
+                            local key = ownerKey .. "_" .. animId
+                            if not autoBlockPlayedAnims[key] then
+                                autoBlockPlayedAnims[key] = true
+                                autoBlockBusy = true
+                                task.spawn(function()
+                                    if timing.delay > 0 then task.wait(timing.delay / 1000) end
+                                    pcall(function()
+                                        if VirtualInputManager then
+                                            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+                                        else
+                                            keypress(0x46)
+                                        end
+                                    end)
+                                    task.wait(timing.hold / 1000)
+                                    pcall(function()
+                                        if VirtualInputManager then
+                                            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+                                        else
+                                            keyrelease(0x46)
+                                        end
+                                    end)
+                                    task.wait(0.05)
+                                    autoBlockBusy = false
+                                    autoBlockLastTime = tick()
+                                    task.delay(timing.hold / 1000 + 0.2, function()
+                                        autoBlockPlayedAnims[key] = nil
+                                    end)
+                                end)
+                                return true
                             end
                         end
-                        if matched then break end
-                    end
-                end
-
-                if not matched then
-                    local standMorph = p.Character:FindFirstChild("StandMorph") or (Workspace:FindFirstChild("Living") and Workspace.Living:FindFirstChild(p.Name) and Workspace.Living[p.Name]:FindFirstChild("StandMorph"))
-                    if standMorph then
-                        local sHum = standMorph:FindFirstChildOfClass("Humanoid")
-                        if sHum then
-                            for _, track in ipairs(sHum:GetPlayingAnimationTracks()) do
-                                local id = tostring(track.Animation.AnimationId)
-                                for animId, timing in pairs(AutoBlockTimings) do
-                                    if id:find(animId) then
-                                        matched = timing
-                                        matchedId = animId
-                                        break
-                                    end
-                                end
-                                if matched then break end
-                            end
-                        end
-                    end
-                end
-
-                if matched and matchedId then
-                    local key = p.UserId .. "_" .. matchedId
-                    if not autoBlockPlayedAnims[key] then
-                        autoBlockPlayedAnims[key] = true
-                        autoBlockBusy = true
-
-                        task.spawn(function()
-                            if matched.delay > 0 then
-                                task.wait(matched.delay / 1000)
-                            end
-
-                            pcall(function()
-                                if VirtualInputManager then
-                                    VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
-                                else
-                                    keypress(0x46)
-                                end
-                            end)
-
-                            task.wait(matched.hold / 1000)
-
-                            pcall(function()
-                                if VirtualInputManager then
-                                    VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
-                                else
-                                    keyrelease(0x46)
-                                end
-                            end)
-
-                            task.wait(0.05)
-                            autoBlockBusy = false
-                            autoBlockLastTime = tick()
-
-                            task.delay(matched.hold / 1000 + 0.2, function()
-                                autoBlockPlayedAnims[key] = nil
-                            end)
-                        end)
-
-                        return
+                        break
                     end
                 end
             end
         end
+        return false
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player and p.Character then
+            local skip = false
+            if ignoreFriends and friendsList[p.UserId] then skip = true end
+            if not skip then
+                local tHrp = p.Character:FindFirstChild("HumanoidRootPart")
+                if tHrp and (tHrp.Position - myHrp.Position).Magnitude <= scanRadius then
+                    local tHum = p.Character:FindFirstChildOfClass("Humanoid")
+                    if tHum then
+                        local animator = tHum:FindFirstChildOfClass("Animator")
+                        if animator and scanAnimator(animator, tHrp, tostring(p.UserId), false) then return end
+                    end
+                    local standMorph = p.Character:FindFirstChild("StandMorph") or (Workspace:FindFirstChild("Living") and Workspace.Living:FindFirstChild(p.Name) and Workspace.Living[p.Name]:FindFirstChild("StandMorph"))
+                    if standMorph then
+                        local sHum = standMorph:FindFirstChildOfClass("Humanoid")
+                        if sHum then
+                            local sAnimator = sHum:FindFirstChildOfClass("Animator")
+                            if sAnimator and scanAnimator(sAnimator, tHrp, tostring(p.UserId) .. "_stand", false) then return end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if config.AutoBlock_NPC then
+        local living = Workspace:FindFirstChild("Living")
+        if living then
+            for _, npc in ipairs(living:GetChildren()) do
+                if npc:IsA("Model") then
+                    local npcHrp = npc:FindFirstChild("HumanoidRootPart")
+                    if npcHrp and (npcHrp.Position - myHrp.Position).Magnitude <= scanRadius then
+                        local npcHum = npc:FindFirstChildOfClass("Humanoid")
+                        if npcHum then
+                            local animator = npcHum:FindFirstChildOfClass("Animator")
+                            if animator and scanAnimator(animator, npcHrp, "npc_" .. npc.Name, false) then return end
+                        end
+                        local standMorph = npc:FindFirstChild("StandMorph")
+                        if standMorph then
+                            local sHum = standMorph:FindFirstChildOfClass("Humanoid")
+                            if sHum then
+                                local sAnimator = sHum:FindFirstChildOfClass("Animator")
+                                if sAnimator and scanAnimator(sAnimator, npcHrp, "npc_stand_" .. npc.Name, false) then return end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function getClosestTarget()
+    local char = player.Character
+    if not char then return nil end
+    local myHrp = char:FindFirstChild("HumanoidRootPart")
+    if not myHrp then return nil end
+    local closest = math.huge
+    local target = nil
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player and p.Character then
+            local tHrp = p.Character:FindFirstChild("HumanoidRootPart")
+            if tHrp then
+                local hum = p.Character:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health > 0 then
+                    local part = p.Character:FindFirstChild(config.Aim_Part) or tHrp
+                    if part then
+                        local dist = (part.Position - myHrp.Position).Magnitude
+                        if dist < closest and dist < 500 then
+                            closest = dist
+                            target = part
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return target
+end
+
+local function updateAim()
+    if not config.Aim_Enabled then return end
+    if config.Aim_Bind and not aimActive then return end
+    local target = getClosestTarget()
+    if not target then return end
+    local targetPos = target.Position
+    if config.Aim_Predict then
+        local velocity = target.AssemblyLinearVelocity
+        local ping = player:GetNetworkPing()
+        targetPos = targetPos + velocity * ping * 2
+    end
+    if config.Aim_Mode == "Default" then
+        local myHrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if myHrp then
+            local myPos = camera.CFrame.Position
+            camera.CFrame = CFrame.lookAt(myPos, targetPos)
+        end
+    elseif config.Aim_Mode == "Silent" then
+        originalAimCFrame = camera.CFrame
+        camera.CFrame = CFrame.lookAt(camera.CFrame.Position, targetPos)
     end
 end
 
@@ -1817,11 +3848,8 @@ task.spawn(function()
                         local id = tostring(track.Animation.AnimationId)
                         local replacement = nil
                         local speed = 0.85
-                        if id:find("11886827025") then
-                            replacement = OldBoxing_Replacement1
-                        elseif id:find("11886825775") then
-                            replacement = OldBoxing_Replacement2
-                        end
+                        if id:find("11886827025") then replacement = OldBoxing_Replacement1
+                        elseif id:find("11886825775") then replacement = OldBoxing_Replacement2 end
                         if replacement then
                             track:Stop(0)
                             local found = false
@@ -1867,12 +3895,9 @@ RunService.Heartbeat:Connect(function(dt)
     local char = player.Character
     if char then
         local hum = char:FindFirstChildOfClass("Humanoid")
-        
         if config.Invis_Enabled and hum then
             for _, track in ipairs(hum:GetPlayingAnimationTracks()) do
-                if track.Animation.AnimationId ~= InvisAnimId then
-                    track:Stop(0)
-                end
+                if track.Animation.AnimationId ~= InvisAnimId then track:Stop(0) end
             end
             if not invisTrack or not invisTrack.IsPlaying then
                 local anim = Instance.new("Animation")
@@ -1884,7 +3909,6 @@ RunService.Heartbeat:Connect(function(dt)
             end
             invisTrack.TimePosition = 0.3
         end
-        
         if config.IdleEnabled and hum then
             local hrp = char:FindFirstChild("HumanoidRootPart")
             if hrp then
@@ -1915,7 +3939,6 @@ RunService.Heartbeat:Connect(function(dt)
                 idleTrack:Stop() idleTrack = nil idlePlaying = false
             end
         end
-    
         if config.OldSP_Enabled then
             local standMorph = getStandMorph()
             if standMorph then
@@ -1951,7 +3974,6 @@ RunService.Heartbeat:Connect(function(dt)
             end
         end
     end
-    
     if config.Tracker_Enabled then
         for _, p in ipairs(Players:GetPlayers()) do
             if p ~= player and p.Character then
@@ -1985,7 +4007,6 @@ RunService.Heartbeat:Connect(function(dt)
             trackers[p] = nil
         end
     end
-
     if config.ItemESP_Enabled then
         for _, obj in ipairs(Workspace:GetDescendants()) do
             if obj:IsA("Tool") or obj:IsA("Accessory") or obj.Name:find("Spawn") then
@@ -2008,7 +4029,6 @@ RunService.Heartbeat:Connect(function(dt)
             itemESPObjects[obj] = nil
         end
     end
-
     if config.SFE_Enabled then
         for p, _ in pairs(sfeTargets) do
             if p.Character then
@@ -2024,7 +4044,6 @@ RunService.Heartbeat:Connect(function(dt)
             end
         end
     end
-
     if config.Circle_Enabled and circlePart then
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         if hrp then
@@ -2033,7 +4052,6 @@ RunService.Heartbeat:Connect(function(dt)
             local rayParams = RaycastParams.new()
             rayParams.FilterDescendantsInstances = {char, circlePart}
             rayParams.FilterType = Enum.RaycastFilterType.Exclude
-            
             local result = Workspace:Raycast(rayOrigin, rayDirection, rayParams)
             if result then
                 circlePart.CFrame = CFrame.new(result.Position + Vector3.new(0, 0.1, 0)) * CFrame.Angles(0, 0, math.rad(90))
@@ -2057,10 +4075,16 @@ task.spawn(function()
 end)
 
 UserInputService.InputBegan:Connect(function(input, gp)
-    if gp then return end
+    if gp or input.KeyCode == Enum.KeyCode.LeftControl or input.KeyCode == Enum.KeyCode.LeftShift then return end
     if input.KeyCode == Enum.KeyCode.E then
         isPlayerHoldingE = true
         triggerBarrageRestart()
+    end
+    if input.KeyCode == Enum.KeyCode[config.FlyKey] then
+        config.Fly_Enabled = not config.Fly_Enabled
+        if config.Fly_Enabled then enableFly() else disableFly() end
+        saveConfig()
+        return
     end
     if input.KeyCode == Enum.KeyCode[config.HideGuiKey] then
         Window:Toggle()
@@ -2068,14 +4092,26 @@ UserInputService.InputBegan:Connect(function(input, gp)
     end
     if input.KeyCode == Enum.KeyCode[config.Key] then doShuffle() end
     if input.KeyCode == Enum.KeyCode[SP_T_KEY] then doSpin() end
-    if input.KeyCode == Enum.KeyCode[config.FlyKey] and config.Fly_Enabled then
-        if FlyState.Enabled then disableFly() else enableFly() end
+    if config.Aim_Enabled and config.Aim_Bind and input.KeyCode == Enum.KeyCode[config.Aim_Key] then
+        aimActive = true
     end
 end)
 
 UserInputService.InputEnded:Connect(function(input, gp)
     if input.KeyCode == Enum.KeyCode.E then
         isPlayerHoldingE = false
+    end
+    if config.Aim_Enabled and config.Aim_Bind and input.KeyCode == Enum.KeyCode[config.Aim_Key] then
+        aimActive = false
+        if config.Aim_Mode == "Silent" and originalAimCFrame then
+            camera.CFrame = originalAimCFrame
+        end
+    end
+end)
+
+RunService.RenderStepped:Connect(function()
+    if config.Aim_Enabled then
+        updateAim()
     end
 end)
 
@@ -2185,4 +4221,72 @@ _G.PrideHubUnload = function()
     if rainGui then rainGui:Destroy() end
     for _, data in ipairs(oldBoxingTracks) do pcall(function() data.track:Stop() end) end
     oldBoxingTracks = {}
+    if AutofarmConfig.ServerHop then stopAutoReconnect() end
+    if autoReconnectThread then pcall(function() task.cancel(autoReconnectThread) end) end
+    if hopConnection then pcall(function() task.cancel(hopConnection) end) end
+    if farmCoroutine then pcall(function() task.cancel(farmCoroutine) end) end
+    if autoSellLoopThread then pcall(function() task.cancel(autoSellLoopThread) end) end
+    if autoStealThread then pcall(function() task.cancel(autoStealThread) end) end
+    if autoBuyThread then pcall(function() task.cancel(autoBuyThread) end) end
+    if hpMonitorThread then pcall(function() task.cancel(hpMonitorThread) end) end
+    if lockConnection then pcall(function() lockConnection:Disconnect() end) end
+    if cameraLockConnection then pcall(function() cameraLockConnection:Disconnect() end) end
+    if mouseInputConn then pcall(function() mouseInputConn:Disconnect() end) end
+    if noclipConnection then pcall(function() noclipConnection:Disconnect() end) end
+    if animConnection then pcall(function() animConnection:Disconnect() end) end
+    if cameraNoclipActive then pcall(disableCameraNoclip) end
+    if threeDDisabled then pcall(disable3DOff) end
 end
+
+-- Автозапуск отключен
+-- startAutofarm()
+-- startAutoSteal()
+
+applyFPSCap(AutofarmConfig.FPSCap)
+applyRenderDistance(AutofarmConfig.RenderDistance)
+if AutofarmConfig.RemoveTrees then removeTreesAndBushes() end
+if AutofarmConfig.ServerHop then startServerHop() end
+if AutofarmConfig.AutoSell then startAutoSell() end
+setNoclip(false)
+setWeather(WEATHER_VALUE)
+if AutofarmConfig.OptLowGraphics then setLowGraphics(true) end
+if AutofarmConfig.OptDisableShadows then setDisableShadows(true) end
+if AutofarmConfig.OptRemoveParticles then setRemoveParticles(true) end
+if AutofarmConfig.OptRemoveWeather then setForceSunny(true) end
+
+local charConn = player.CharacterAdded:Connect(function(char)
+    char:WaitForChild("HumanoidRootPart", 10)
+    task.wait(2)
+    if autofarmEnabled then
+        disableAnim()
+        unlockPosition()
+        task.wait(0.5)
+        startAutofarm()
+    end
+    setNoclip(noclipEnabled)
+end)
+table.insert(connections, charConn)
+
+_G.VoidYBAFarm = {
+    gui = nil,
+    cleanup = function()
+        autofarmEnabled = false
+        stopHPMonitor()
+        if lockConnection then pcall(function() lockConnection:Disconnect() end) end
+        if cameraLockConnection then pcall(function() cameraLockConnection:Disconnect() end) end
+        if mouseInputConn then pcall(function() mouseInputConn:Disconnect() end) end
+        if noclipConnection then pcall(function() noclipConnection:Disconnect() end) end
+        if animConnection then pcall(function() animConnection:Disconnect() end) end
+        if hopConnection then pcall(function() task.cancel(hopConnection) end) end
+        if farmCoroutine then pcall(function() task.cancel(farmCoroutine) end) end
+        if autoSellLoopThread then pcall(function() task.cancel(autoSellLoopThread) end) end
+        if autoStealThread then pcall(function() task.cancel(autoStealThread) end) end
+        if autoBuyThread then pcall(function() task.cancel(autoBuyThread) end) end
+        stopAutoReconnect()
+        if cameraNoclipActive then pcall(disableCameraNoclip) end
+        if threeDDisabled then pcall(disable3DOff) end
+        if AutofarmConfig.OptLowGraphics then pcall(function() setLowGraphics(false) end) end
+        if AutofarmConfig.OptDisableShadows then pcall(function() setDisableShadows(false) end) end
+        if AutofarmConfig.OptRemoveParticles then pcall(function() setRemoveParticles(false) end) end
+    end
+}
